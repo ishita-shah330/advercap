@@ -31,52 +31,10 @@
       <button type="submit" style="width:100%;">Sign In</button>
     </form>
 
-    <p style="margin-top:1.1rem; text-align:center;" class="muted">
+    <p style="margin-top:1.1rem; margin-bottom:0; text-align:center;" class="muted">
       New customer?
       <a href="{{ url_for('signup') }}" style="color:var(--primary); font-weight:700;">Create a Customer Account →</a>
     </p>
-
-    <div class="credentials-box">
-      <div class="credentials-title">Default Seeded Accounts (Click Fill for Quick Demo)</div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Role</th>
-              <th>Username</th>
-              <th>Password</th>
-              <th>Accessible Pages</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><span class="badge-role badge-customer">CUSTOMER</span></td>
-              <td><code>customer</code></td>
-              <td><code>customer123</code></td>
-              <td class="muted">Demo Gate, Register Site</td>
-              <td><button type="button" class="btn-secondary btn-sm" onclick="fillLogin('customer','customer123')">Fill</button></td>
-            </tr>
-            <tr>
-              <td><span class="badge-role badge-admin">ADMIN</span></td>
-              <td><code>admin</code></td>
-              <td><code>admin123</code></td>
-              <td class="muted">Demo Gate, Register Site, Analytics</td>
-              <td><button type="button" class="btn-secondary btn-sm" onclick="fillLogin('admin','admin123')">Fill</button></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
   </section>
 </div>
-{% endblock %}
-
-{% block scripts %}
-<script>
-function fillLogin(u, p) {
-  document.getElementById("username").value = u;
-  document.getElementById("password").value = p;
-}
-</script>
 {% endblock %}
