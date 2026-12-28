@@ -1,0 +1,532 @@
+"""Flask backend for AdverCAP (ApiService + WebApp matching Class Diagram)."""
+
+from __future__ import annotations
+
+import base64
+from collections import defaultdict, deque
+from functools import wraps
+import io
+import os
+import secrets
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+import pandas as pd
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+from captcha_tools import CaptchaTools
+import config
+from database import Database
+from engine import AdverCapEngine
+from evaluate import generate_charts, run_benchmark
+from mailer import send_welcome_email, smtp_configured
+
+
+class ApiService:
+    """Rate-limited, origin-checked REST API for CAPTCHA generation and verification."""
+
+    TTL: int = config.TTL
+    RATE: int = config.RATE
+    WINDOW: int = config.WINDOW
+
+    def __init__(self, db: Database, engine: AdverCapEngine) -> None:
+        self.db = db
+        self.engine = engine
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def _limited(self, key: str) -> bool:
+        """Sliding-window rate limiter returning True when `key` exceeds RATE in WINDOW."""
+        now = time.time()
+        bucket = self._hits[key]
+        cutoff = now - self.WINDOW
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.RATE:
+            return True
+        bucket.append(now)
+        return False
+
+    @staticmethod
+    def _extract_request_host() -> str | None:
+        """Extract hostname from Origin or Referer header if present."""
+        header_url = request.headers.get("Origin") or request.headers.get("Referer")
+        if not header_url:
+            return None
+        parsed = urlparse(header_url)
+        return (parsed.hostname or "").lower() or None
+
+    def _origin_ok(self, domain_spec: str, is_demo: bool = False) -> bool:
+        """Verify request origin against comma-separated allowed domains."""
+        allowed = [d.strip().lower() for d in domain_spec.split(",") if d.strip()]
+        if not allowed or "*" in allowed:
+            return True
+
+        req_host = self._extract_request_host()
+        if req_host is None:
+            # Same-host direct call or server-side call without browser Origin header
+            return True
+
+        if is_demo:
+            server_host = (urlparse(request.host_url).hostname or "").lower()
+            if server_host and req_host == server_host:
+                return True
+
+        for domain in allowed:
+            clean = domain.removeprefix("http://").removeprefix("https://").split(":")[0]
+            if req_host == clean or req_host.endswith(f".{clean}"):
+                return True
+        return False
+
+    @staticmethod
+    def _encode_png_data_url(img) -> str:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/png;base64,{b64}"
+
+    def generate(self):
+        """Issue an adversarial CAPTCHA challenge after origin, site, and rate checks."""
+        payload = request.get_json(silent=True) or {}
+        site_key = (
+            payload.get("site_key")
+            or request.args.get("site_key")
+            or request.form.get("site_key")
+            or ""
+        ).strip()
+
+        if not site_key:
+            return jsonify({"ok": False, "error": "missing_site_key"}), 400
+
+        client_ip = request.remote_addr or "unknown"
+        if self._limited(f"gen:{client_ip}:{site_key}"):
+            return jsonify({"ok": False, "error": "rate_limit_exceeded"}), 429
+
+        site = self.db.get_site(site_key)
+        if not site:
+            return jsonify({"ok": False, "error": "invalid_site_key"}), 404
+
+        if not self._origin_ok(site["domain"], is_demo=(site_key == config.DEMO_SITE_KEY)):
+            return jsonify({"ok": False, "error": "origin_not_allowed"}), 403
+
+        self.db.prune_expired_challenges(time.time())
+
+        try:
+            gen = self.engine.generate()
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": "ocr_unavailable", "detail": str(exc)}), 503
+
+        challenge_id = secrets.token_urlsafe(16)
+        expires = time.time() + self.TTL
+
+        self.db.save_challenge(
+            challenge_id=challenge_id,
+            token=gen["token"],
+            site_key=site_key,
+            epsilon=gen["epsilon"],
+            ocr_output=gen["ocr_output"],
+            blinded=gen["blinded"],
+            expires=expires,
+        )
+
+        return jsonify(
+            {
+                "ok": True,
+                "challenge_id": challenge_id,
+                "image": self._encode_png_data_url(gen["image"]),
+                "expires_in": self.TTL,
+                "epsilon": gen["epsilon"],
+                "bot_blinded": bool(gen["blinded"]),
+            }
+        )
+
+    def verify_payload(self, secret_key: str, challenge_id: str, answer: str) -> tuple[dict[str, Any], int]:
+        """Core server-to-server challenge verification logic."""
+        if not secret_key or not challenge_id:
+            return {"ok": False, "success": False, "error": "missing_credentials_or_challenge"}, 400
+
+        with self.db._tx() as conn:
+            row = conn.execute(
+                """
+                SELECT c.id, c.answer_hash, c.site_key, c.epsilon, c.ocr_output,
+                       c.blinded, c.expires, s.secret_hash
+                FROM challenges c
+                JOIN sites s ON s.site_key = c.site_key
+                WHERE c.id = ?
+                """,
+                (challenge_id,),
+            ).fetchone()
+
+            if not row:
+                return {"ok": False, "success": False, "error": "challenge_not_found_or_used"}, 404
+
+            if self.db.sha(secret_key) != row["secret_hash"]:
+                return {"ok": False, "success": False, "error": "invalid_secret_key"}, 401
+
+            # One-time challenge consumption (find, delete, and log)
+            conn.execute("DELETE FROM challenges WHERE id = ?", (challenge_id,))
+
+        now = time.time()
+        expired = now > float(row["expires"])
+        clean_answer = (answer or "").strip().upper()
+        human_ok = (not expired) and bool(clean_answer) and (
+            self.db.sha(clean_answer) == row["answer_hash"]
+        )
+
+        logged_token = clean_answer if human_ok else f"id:{challenge_id[:10]}"
+        self.db.log_experiment(
+            token=logged_token,
+            epsilon=float(row["epsilon"]),
+            ocr_output=row["ocr_output"],
+            bot_blinded=int(row["blinded"]),
+            human_ok=int(human_ok),
+            site_key=row["site_key"],
+        )
+
+        return {
+            "ok": True,
+            "success": human_ok,
+            "expired": expired,
+            "epsilon": float(row["epsilon"]),
+            "bot_blinded": bool(row["blinded"]),
+        }, 200
+
+    def verify(self):
+        """HTTP endpoint called by customer website servers to verify a visitor's answer."""
+        payload = request.get_json(silent=True) or request.form
+        secret_key = (payload.get("secret_key") or "").strip()
+        challenge_id = (payload.get("challenge_id") or "").strip()
+        answer = (payload.get("answer") or "").strip()
+
+        client_ip = request.remote_addr or "unknown"
+        if self._limited(f"ver:{client_ip}"):
+            return jsonify({"ok": False, "success": False, "error": "rate_limit_exceeded"}), 429
+
+        body, status = self.verify_payload(secret_key=secret_key, challenge_id=challenge_id, answer=answer)
+        return jsonify(body), status
+
+    def health(self):
+        """Service health and OCR availability check."""
+        return jsonify(
+            {
+                "status": "ok",
+                "tesseract_available": self.engine.tools.tesseract_available,
+                "device": str(self.engine.device),
+                "ttl": self.TTL,
+                "rate_limit": f"{self.RATE}/{self.WINDOW}s",
+            }
+        )
+
+
+class WebApp:
+    """Flask web portal hosting the demo gate, owner registration, and analytics."""
+
+    def __init__(self, pretrained: bool = True, db_path: str | None = None) -> None:
+        self.app = Flask(__name__)
+        self.app.wsgi_app = ProxyFix(self.app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+        self.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(24))
+        self.app.secret_key = self.secret_key
+
+        self.db = Database(db_path=db_path)
+        self.db.init_db(seed_demo=True)
+
+        self.tools = CaptchaTools()
+        self.engine = AdverCapEngine(pretrained=pretrained, tools=self.tools)
+        self.api = ApiService(db=self.db, engine=self.engine)
+
+        self._register_routes()
+
+    def _register_routes(self) -> None:
+        app = self.app
+
+        @app.context_processor
+        def inject_user():
+            username = session.get("username")
+            role = session.get("role")
+            current_user = {"username": username, "role": role} if username and role else None
+            return {"current_user": current_user}
+
+        def require_roles(*allowed_roles: str):
+            def decorator(fn):
+                @wraps(fn)
+                def wrapper(*args, **kwargs):
+                    role = session.get("role")
+                    if not role:
+                        return redirect(url_for("login", next=request.path))
+                    if role not in allowed_roles:
+                        return render_template("forbidden.html"), 403
+                    return fn(*args, **kwargs)
+                return wrapper
+            return decorator
+
+        @app.after_request
+        def add_cors_headers(response):
+            if request.path.startswith("/api/") or request.path == "/static/widget.js":
+                origin = request.headers.get("Origin")
+                response.headers["Access-Control-Allow-Origin"] = origin or "*"
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+            return response
+
+        @app.route("/api/generate", methods=["GET", "POST", "OPTIONS"])
+        def api_generate():
+            if request.method == "OPTIONS":
+                return ("", 204)
+            return self.api.generate()
+
+        @app.route("/api/verify", methods=["POST", "OPTIONS"])
+        def api_verify():
+            if request.method == "OPTIONS":
+                return ("", 204)
+            return self.api.verify()
+
+        @app.route("/api/health", methods=["GET"])
+        def api_health():
+            return self.api.health()
+
+        @app.route("/login", methods=["GET", "POST"])
+        def login():
+            return self.login()
+
+        @app.route("/signup", methods=["GET", "POST"])
+        def signup():
+            return self.signup()
+
+        @app.route("/logout", methods=["GET", "POST"])
+        def logout():
+            return self.logout()
+
+        @app.route("/", methods=["GET", "POST"])
+        @app.route("/gate", methods=["GET", "POST"])
+        @require_roles("customer", "admin")
+        def gate():
+            return self.gate()
+
+        @app.route("/register", methods=["GET", "POST"])
+        @require_roles("customer", "admin")
+        def register():
+            return self.register()
+
+        @app.route("/analytics", methods=["GET", "POST"])
+        @require_roles("admin")
+        def analytics():
+            return self.analytics()
+
+        @app.route("/database", methods=["GET"])
+        @require_roles("admin")
+        def live_database():
+            return self.live_database()
+
+    @staticmethod
+    def _safe_next_url(raw_next: str | None) -> str:
+        """Allow only local relative paths for post-login redirect."""
+        if raw_next and raw_next.startswith("/") and not raw_next.startswith("//"):
+            return raw_next
+        return url_for("gate")
+
+    def login(self):
+        """Portal login supporting Customer (Demo + Register) and Admin (all 3 pages)."""
+        if session.get("role"):
+            return redirect(url_for("gate"))
+
+        error = None
+        notice = session.pop("auth_notice", None)
+        notice_kind = session.pop("auth_notice_kind", "success")
+        next_url = request.args.get("next") or request.form.get("next") or ""
+        if request.method == "POST":
+            username = (request.form.get("username") or "").strip()
+            password = request.form.get("password") or ""
+            user = self.db.authenticate_user(username=username, password=password)
+            if user:
+                session.clear()
+                session["username"] = user["username"]
+                session["role"] = user["role"]
+                target = self._safe_next_url(next_url)
+                if user["role"] == "customer" and target.startswith("/analytics"):
+                    target = url_for("gate")
+                return redirect(target)
+            error = "Invalid username/email or password."
+
+        return render_template(
+            "login.html",
+            error=error,
+            notice=notice,
+            notice_kind=notice_kind,
+            next_url=next_url,
+        )
+
+    def signup(self):
+        """Customer self-registration with welcome/confirmation email delivery."""
+        if session.get("role"):
+            return redirect(url_for("gate"))
+
+        error = None
+        form_data = {"username": "", "email": ""}
+        if request.method == "POST":
+            username = (request.form.get("username") or "").strip()
+            email = (request.form.get("email") or "").strip()
+            password = request.form.get("password") or ""
+            confirm = request.form.get("confirm_password") or ""
+            form_data = {"username": username, "email": email}
+
+            if len(username) < 3:
+                error = "Username must be at least 3 characters."
+            elif "@" not in email or "." not in email.split("@")[-1]:
+                error = "Please enter a valid email address."
+            elif len(password) < 6:
+                error = "Password must be at least 6 characters."
+            elif password != confirm:
+                error = "Passwords do not match."
+            else:
+                try:
+                    created = self.db.create_customer(
+                        username=username,
+                        email=email,
+                        password=password,
+                    )
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    mail_res = send_welcome_email(
+                        to_email=created["email"],
+                        username=created["username"],
+                        login_url=url_for("login", _external=True),
+                        db=self.db,
+                    )
+                    session["auth_notice"] = mail_res["message"]
+                    session["auth_notice_kind"] = (
+                        "success" if mail_res["status"] != "failed" else "warning"
+                    )
+                    return redirect(url_for("login"))
+
+        return render_template(
+            "signup.html",
+            error=error,
+            form_data=form_data,
+            smtp_ready=smtp_configured(),
+        )
+
+    def logout(self):
+        """Clear active login session and return to login screen."""
+        session.clear()
+        return redirect(url_for("login"))
+
+    def gate(self):
+        """Demo customer signup page protected by the AdverCAP JS widget."""
+        result = None
+        submitted_user = ""
+        if request.method == "POST":
+            submitted_user = (request.form.get("username") or "").strip()
+            challenge_id = (request.form.get("advercap_challenge_id") or "").strip()
+            answer = (request.form.get("advercap_answer") or "").strip()
+            result, _ = self.api.verify_payload(
+                secret_key=config.DEMO_SECRET_KEY,
+                challenge_id=challenge_id,
+                answer=answer,
+            )
+
+        return render_template(
+            "gate.html",
+            site_key=config.DEMO_SITE_KEY,
+            result=result,
+            submitted_user=submitted_user,
+            tesseract_ok=self.tools.tesseract_available,
+        )
+
+    def register(self):
+        """Website Owner portal to register domains and obtain integration snippets."""
+        created_site = None
+        error = None
+        if request.method == "POST":
+            name = (request.form.get("name") or "").strip()
+            domain = (request.form.get("domain") or "").strip()
+            if not name or not domain:
+                error = "Both Website Name and Allowed Domain(s) are required."
+            else:
+                created_site = self.db.register_site(name=name, domain=domain)
+
+        sites = self.db.list_sites()
+        server_origin = request.host_url.rstrip("/")
+        return render_template(
+            "register.html",
+            created_site=created_site,
+            error=error,
+            sites=sites,
+            server_origin=server_origin,
+        )
+
+    def analytics(self):
+        """Analytics dashboard showing bot failure rate, human validation rate, and plots."""
+        benchmark_msg = None
+        if request.method == "POST" and request.form.get("action") == "run_benchmark":
+            samples = int(request.form.get("samples") or 3)
+            samples = max(1, min(samples, 10))
+            try:
+                summary = run_benchmark(
+                    samples_per_eps=samples,
+                    db=self.db,
+                    engine=self.engine,
+                )
+                benchmark_msg = (
+                    f"Completed {summary['total_trials']} OCR benchmark trials across "
+                    f"{len(summary['epsilons'])} epsilon values."
+                )
+            except RuntimeError as exc:
+                benchmark_msg = f"Benchmark error: {exc}"
+
+        rows = self.db.fetch_experiments(limit=2000)
+        stats = {
+            "total": len(rows),
+            "bot_failure_rate": 0.0,
+            "human_validation_rate": 0.0,
+            "avg_epsilon": 0.0,
+            "by_epsilon": [],
+        }
+
+        chart_files = []
+        if rows:
+            df = pd.DataFrame(rows)
+            stats["bot_failure_rate"] = round(float(df["bot_blinded"].mean() * 100.0), 2)
+            stats["human_validation_rate"] = round(float(df["human_ok"].mean() * 100.0), 2)
+            stats["avg_epsilon"] = round(float(df["epsilon"].mean()), 4)
+
+            grouped = (
+                df.groupby("epsilon", as_index=False)
+                .agg(
+                    trials=("id", "count"),
+                    bot_failure_rate=("bot_blinded", lambda s: round(float(s.mean() * 100.0), 2)),
+                    human_validation_rate=("human_ok", lambda s: round(float(s.mean() * 100.0), 2)),
+                )
+                .sort_values("epsilon")
+            )
+            stats["by_epsilon"] = grouped.to_dict(orient="records")
+            chart_files = generate_charts(df, out_dir=config.CHARTS_DIR)
+
+        return render_template(
+            "analytics.html",
+            stats=stats,
+            recent_rows=rows[:20],
+            email_logs=self.db.fetch_email_logs(limit=15),
+            chart_files=chart_files,
+            benchmark_msg=benchmark_msg,
+            tesseract_ok=self.tools.tesseract_available,
+        )
+
+    def live_database(self):
+        """Admin-only live SQLite inspector showing all tables and rows in database.db."""
+        snapshot = self.db.get_live_snapshot(row_limit=50)
+        return render_template("database.html", snapshot=snapshot)
+
+
+def create_app(pretrained: bool = True, db_path: str | None = None) -> Flask:
+    """Application factory for running or testing AdverCAP."""
+    return WebApp(pretrained=pretrained, db_path=db_path).app
+
+
+if __name__ == "__main__":
+    web_app = create_app(pretrained=True)
+    port = int(os.environ.get("PORT", "5000"))
+    host = os.environ.get("HOST", "127.0.0.1")
+    debug = os.environ.get("FLASK_DEBUG", "true").lower() in ("1", "true", "yes")
+    web_app.run(host=host, port=port, debug=debug)
