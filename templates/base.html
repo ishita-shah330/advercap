@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}AdverCAP{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="logo" href="{{ url_for('gate') if current_user else url_for('login') }}">
+      <span class="logo-icon" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </span>
+      <span>Adver<span class="brand-accent">CAP</span></span>
+    </a>
+
+    <nav class="nav">
+      {% if current_user %}
+        <a href="{{ url_for('gate') }}" class="{% if request.path in ['/', '/gate'] %}active{% endif %}">Demo Gate</a>
+        <a href="{{ url_for('register') }}" class="{% if request.path == '/register' %}active{% endif %}">Register Site &amp; Integrate</a>
+        {% if current_user.role == 'admin' %}
+          <a href="{{ url_for('analytics') }}" class="{% if request.path == '/analytics' %}active{% endif %}">Analytics &amp; Benchmark</a>
+          <a href="{{ url_for('live_database') }}" class="{% if request.path == '/database' %}active{% endif %}">Live Database</a>
+        {% endif %}
+        <span class="nav-user">
+          <span class="badge-role badge-{{ current_user.role }}">{{ current_user.role|upper }}</span>
+          <span class="muted">{{ current_user.username }}</span>
+          <a href="{{ url_for('logout') }}" class="logout-link">Logout</a>
+        </span>
+      {% else %}
+        <a href="{{ url_for('login') }}" class="{% if request.path == '/login' %}active{% endif %}">Login</a>
+        <a href="{{ url_for('signup') }}" class="{% if request.path == '/signup' %}active{% endif %}">Customer Sign Up</a>
+      {% endif %}
+    </nav>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

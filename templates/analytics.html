@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% block title %}Analytics & Benchmark — AdverCAP{% endblock %}
+
+{% block content %}
+<div class="page-hero">
+  <div>
+    <div class="hero-eyebrow">Admin Security Telemetry · SQLite + Pandas + Seaborn</div>
+    <h1>Security &amp; Usability Analytics</h1>
+    <p class="muted" style="margin:0;">
+      Measure Tesseract OCR bot failure rates against human validation rates across FGSM epsilon levels.
+    </p>
+  </div>
+  <form method="POST" action="{{ url_for('analytics') }}" style="display:flex; gap:0.65rem; align-items:center;">
+    <input type="hidden" name="action" value="run_benchmark" />
+    <label for="samples" style="margin:0; white-space:nowrap;">Samples/ε:</label>
+    <input type="number" id="samples" name="samples" value="3" min="1" max="10" style="width:74px; margin:0;" />
+    <button type="submit">Run OCR Benchmark</button>
+  </form>
+</div>
+
+{% if benchmark_msg %}
+<div class="alert alert-success">{{ benchmark_msg }}</div>
+{% endif %}
+{% if not tesseract_ok %}
+<div class="alert alert-warning">
+  Tesseract OCR binary is not installed yet, so running the benchmark requires installing Tesseract-OCR first.
+</div>
+{% endif %}
+
+<div class="stat-grid">
+  <div class="stat-card">
+    <div class="stat-label">Total Logged Trials</div>
+    <div class="stat-value">{{ stats.total }}</div>
+  </div>
+  <div class="stat-card stat-green">
+    <div class="stat-label">Bot Classification Failure Rate</div>
+    <div class="stat-value">{{ stats.bot_failure_rate }}%</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Human Access Validation Rate</div>
+    <div class="stat-value">{{ stats.human_validation_rate }}%</div>
+  </div>
+  <div class="stat-card stat-amber">
+    <div class="stat-label">Mean Epsilon (ε)</div>
+    <div class="stat-value">{{ stats.avg_epsilon }}</div>
+  </div>
+</div>
+
+{% if chart_files %}
+<div class="grid-2">
+  {% for fname in chart_files %}
+  <section class="card">
+    <img class="chart-img" src="{{ url_for('static', filename='charts/' + fname) }}?v={{ stats.total }}" alt="{{ fname }}" />
+  </section>
+  {% endfor %}
+</div>
+{% endif %}
+
+<section class="card">
+  <h2>Breakdown by Epsilon Level</h2>
+  {% if stats.by_epsilon %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Epsilon (ε)</th>
+          <th>Trials</th>
+          <th>Bot Failure Rate (%)</th>
+          <th>Human Validation Rate (%)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in stats.by_epsilon %}
+        <tr>
+          <td><code>{{ row.epsilon }}</code></td>
+          <td>{{ row.trials }}</td>
+          <td><span class="pill pill-ok">{{ row.bot_failure_rate }}%</span></td>
+          <td><span class="pill pill-ok">{{ row.human_validation_rate }}%</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No experiment records yet. Solve a CAPTCHA on Demo Gate or click "Run OCR Benchmark".</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Recent Experiment Records</h2>
+  {% if recent_rows %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Epsilon</th>
+          <th>OCR Guess</th>
+          <th>Bot Blinded</th>
+          <th>Human OK</th>
+          <th>Timestamp</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in recent_rows %}
+        <tr>
+          <td>{{ r.id }}</td>
+          <td><code>{{ r.epsilon }}</code></td>
+          <td><code>{{ r.ocr_output or "(empty)" }}</code></td>
+          <td><span class="pill {{ 'pill-ok' if r.bot_blinded else 'pill-bad' }}">{{ "Yes" if r.bot_blinded else "No" }}</span></td>
+          <td><span class="pill {{ 'pill-ok' if r.human_ok else 'pill-bad' }}">{{ "Yes" if r.human_ok else "No" }}</span></td>
+          <td class="muted">{{ r.ts }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No records logged yet.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Customer Signup Email Logs</h2>
+  {% if email_logs %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Recipient</th>
+          <th>Subject</th>
+          <th>Status</th>
+          <th>Timestamp</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in email_logs %}
+        <tr>
+          <td>{{ m.id }}</td>
+          <td><code>{{ m.recipient }}</code></td>
+          <td>{{ m.subject }}</td>
+          <td>
+            <span class="pill {{ 'pill-ok' if m.status == 'sent' else ('pill-warn' if m.status == 'simulated' else 'pill-bad') }}">{{ m.status }}</span>
+            {% if m.error %}<span class="muted">({{ m.error }})</span>{% endif %}
+          </td>
+          <td class="muted">{{ m.ts }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No customer signup emails logged yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

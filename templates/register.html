@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+{% block title %}Register Site & Integration Guide — AdverCAP{% endblock %}
+
+{% block content %}
+<div class="page-hero">
+  <div>
+    <div class="hero-eyebrow">Drop-In Website Security · Two-Key Verification</div>
+    <h1>Register Site &amp; Integrate</h1>
+    <p class="muted" style="margin:0;">
+      Generate a public <code>site_key</code> and private <code>secret_key</code> to protect any external website form.
+    </p>
+  </div>
+</div>
+
+<div class="grid-2">
+  <section class="card card-highlight">
+    <h2>Register New Website</h2>
+    <p class="muted">
+      Register your domain to unlock widget HTML &amp; backend verification snippets.
+    </p>
+
+    {% if error %}
+    <div class="alert alert-danger">{{ error }}</div>
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('register') }}">
+      <label for="name">Website Name</label>
+      <input type="text" id="name" name="name" placeholder="e.g. My E-Commerce Portal" required />
+
+      <label for="domain">Allowed Domain(s) (comma-separated)</label>
+      <input type="text" id="domain" name="domain" placeholder="e.g. localhost, 127.0.0.1, example.com" required />
+
+      <button type="submit" style="width:100%;">Generate API Keys</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Integration Workflow</h2>
+    <ol class="step-list">
+      <li class="step-item">
+        <span class="step-num">1</span>
+        <div><strong>Register Domain:</strong> Obtain your public <code>site_key</code> and private <code>secret_key</code>.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">2</span>
+        <div><strong>Embed Widget:</strong> Add the <code>&lt;div class="advercap-widget"&gt;</code> tag inside your form and include <code>widget.js</code>.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">3</span>
+        <div><strong>Server Verify:</strong> Post <code>secret_key</code>, <code>advercap_challenge_id</code>, and <code>advercap_answer</code> to <code>{{ server_origin }}/api/verify</code>.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">4</span>
+        <div><strong>Allow or Reject:</strong> Proceed only when the JSON response returns <code>"success": true</code>.</div>
+      </li>
+    </ol>
+  </section>
+</div>
+
+{% if created_site %}
+<section class="card card-highlight">
+  <div class="alert alert-success">
+    <strong>Site Registered!</strong> Copy your <code>secret_key</code> now — only its SHA-256 hash is stored in SQLite.
+  </div>
+  <div class="grid-2" style="margin-bottom:1rem;">
+    <div>
+      <label>Public Site Key</label>
+      <code>{{ created_site.site_key }}</code>
+    </div>
+    <div>
+      <label>Private Secret Key</label>
+      <code>{{ created_site.secret_key }}</code>
+    </div>
+  </div>
+
+  <h3>1. Paste into Your Website HTML Form</h3>
+  <div class="code-block-wrap">
+    <button type="button" class="copy-btn" onclick="copyBlock('html-snippet', this)">Copy</button>
+    <pre id="html-snippet"><code>&lt;form action="/submit-form" method="POST"&gt;
+  &lt;!-- Your form fields (username, email, etc.) --&gt;
+  &lt;div class="advercap-widget" data-site-key="{{ created_site.site_key }}"&gt;&lt;/div&gt;
+  &lt;button type="submit"&gt;Submit&lt;/button&gt;
+&lt;/form&gt;
+&lt;script src="{{ server_origin }}/static/widget.js" defer&gt;&lt;/script&gt;</code></pre>
+  </div>
+
+  <h3>2. Verify on Your Website Backend (Python Example)</h3>
+  <div class="code-block-wrap">
+    <button type="button" class="copy-btn" onclick="copyBlock('py-snippet', this)">Copy</button>
+    <pre id="py-snippet"><code>import requests
+
+resp = requests.post("{{ server_origin }}/api/verify", json={
+    "secret_key": "{{ created_site.secret_key }}",
+    "challenge_id": request.form["advercap_challenge_id"],
+    "answer": request.form["advercap_answer"],
+}).json()
+
+if resp.get("success"):
+    # Allow signup / login
+    pass
+else:
+    # Reject submission
+    pass</code></pre>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Registered Websites</h2>
+  {% if sites %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Site Key</th>
+          <th>Allowed Domains</th>
+          <th>Created (UTC)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in sites %}
+        <tr>
+          <td><strong>{{ s.name }}</strong></td>
+          <td><code>{{ s.site_key }}</code></td>
+          <td><code>{{ s.domain }}</code></td>
+          <td class="muted">{{ s.created[:19] }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No sites registered yet.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function copyBlock(id, btn) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  navigator.clipboard.writeText(el.innerText).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => (btn.textContent = orig), 1500);
+  });
+}
+</script>
+{% endblock %}

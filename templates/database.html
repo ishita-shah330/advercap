@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Live SQLite Database — AdverCAP{% endblock %}
+
+{% block content %}
+<div class="page-hero">
+  <div>
+    <div class="hero-eyebrow">Admin SQLite 3 Inspector · Live Storage</div>
+    <h1>Live Database (<code>database.db</code>)</h1>
+    <p class="muted" style="margin:0;">
+      File: <code>{{ snapshot.db_path }}</code> · Size: <strong>{{ snapshot.size_kb }} KB</strong>
+    </p>
+  </div>
+  <a class="btn" href="{{ url_for('live_database') }}">↻ Refresh Live Data</a>
+</div>
+
+<div class="stat-grid">
+  {% for tbl in snapshot.tables %}
+  <a href="#table-{{ tbl.name }}" class="stat-card" style="text-decoration:none;">
+    <div class="stat-label">{{ tbl.name }}</div>
+    <div class="stat-value">{{ tbl.count }} <span style="font-size:0.85rem; color:var(--muted); font-weight:500;">rows</span></div>
+  </a>
+  {% endfor %}
+</div>
+
+{% for tbl in snapshot.tables %}
+<section class="card" id="table-{{ tbl.name }}">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Table: <code>{{ tbl.name }}</code></h2>
+    <span class="pill pill-ok">{{ tbl.count }} total row(s) · showing latest {{ tbl.rows|length }}</span>
+  </div>
+
+  {% if tbl.rows %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          {% for col in tbl.columns %}
+          <th>{{ col }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in tbl.rows %}
+        <tr>
+          {% for col in tbl.columns %}
+          <td style="max-width:260px; overflow-wrap:anywhere;">
+            {% set val = row[col] %}
+            {% if col in ('secret_hash', 'answer_hash', 'password_hash') and val %}
+              <code title="{{ val }}">{{ val[:18] }}…</code>
+            {% else %}
+              {{ val if val is not none and val != '' else '—' }}
+            {% endif %}
+          </td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin:0;">No rows currently in <code>{{ tbl.name }}</code>.</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

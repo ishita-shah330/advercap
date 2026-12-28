@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Customer Sign Up — AdverCAP{% endblock %}
+
+{% block content %}
+<div class="login-wrapper">
+  <section class="card card-highlight login-box">
+    <div class="hero-eyebrow">Customer Onboarding · Email Confirmation</div>
+    <h1>Customer Sign Up</h1>
+    <p class="muted">
+      Create your AdverCAP customer account to access <strong>Demo Gate</strong> and
+      <strong>Register Site &amp; Integrate</strong>. A confirmation email will be sent to your inbox.
+    </p>
+
+    {% if not smtp_ready %}
+    <div class="alert alert-warning">
+      <strong>SMTP not configured yet:</strong> Accounts still work immediately and emails are recorded in
+      <code>email_logs</code>. To deliver real emails, copy <code>.env.example</code> to <code>.env</code> with your Gmail App Password.
+    </div>
+    {% endif %}
+
+    {% if error %}
+    <div class="alert alert-danger">{{ error }}</div>
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('signup') }}">
+      <label for="username">Username</label>
+      <input type="text" id="username" name="username" value="{{ form_data.username }}" placeholder="e.g. ishita_dev" minlength="3" required autofocus />
+
+      <label for="email">Email Address</label>
+      <input type="email" id="email" name="email" value="{{ form_data.email }}" placeholder="you@example.com" required />
+
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password" placeholder="Minimum 6 characters" minlength="6" required />
+
+      <label for="confirm_password">Confirm Password</label>
+      <input type="password" id="confirm_password" name="confirm_password" placeholder="Re-enter password" minlength="6" required />
+
+      <button type="submit" style="width:100%;">Create Customer Account</button>
+    </form>
+
+    <p style="margin-top:1.1rem; text-align:center;" class="muted">
+      Already have an account?
+      <a href="{{ url_for('login') }}" style="color:var(--primary); font-weight:700;">Sign In →</a>
+    </p>
+  </section>
+</div>
+{% endblock %}

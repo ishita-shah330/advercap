@@ -1,0 +1,292 @@
+"""Automated tests for AdverCAP core modules and Flask API."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+from database import Database
+from app import WebApp
+
+
+@pytest.fixture(scope="module")
+def shared_webapp(tmp_path_factory):
+    db_file = tmp_path_factory.mktemp("advercap") / "test_shared.db"
+    webapp = WebApp(pretrained=False, db_path=str(db_file))
+    webapp.app.config["TESTING"] = True
+    return webapp
+
+
+@pytest.fixture()
+def webapp(shared_webapp):
+    # Reset tables & rate limiter state cleanly for each test
+    with shared_webapp.db._tx() as conn:
+        conn.execute("DELETE FROM experiments")
+        conn.execute("DELETE FROM challenges")
+        conn.execute("DELETE FROM email_logs")
+        conn.execute("DELETE FROM sites WHERE site_key != ?", (config.DEMO_SITE_KEY,))
+        conn.execute(
+            "DELETE FROM users WHERE username NOT IN (?, ?)",
+            (config.DEFAULT_CUSTOMER_USER, config.DEFAULT_ADMIN_USER),
+        )
+    shared_webapp.api._hits.clear()
+    shared_webapp.api.RATE = config.RATE
+    return shared_webapp
+
+
+def test_database_schema_and_pop(tmp_path):
+    db_path = tmp_path / "unit.db"
+    db = Database(db_path=str(db_path))
+    db.init_db(seed_demo=True)
+
+    demo = db.get_site(config.DEMO_SITE_KEY)
+    assert demo is not None
+    assert demo["secret_hash"] == db.sha(config.DEMO_SECRET_KEY)
+
+    db.save_challenge(
+        challenge_id="ch_1",
+        token="AB23C",
+        site_key=config.DEMO_SITE_KEY,
+        epsilon=0.08,
+        ocr_output="AB2BC",
+        blinded=1,
+        expires=time.time() + 120,
+    )
+    popped = db.pop_challenge("ch_1")
+    assert popped is not None
+    assert popped["answer_hash"] == db.sha("AB23C")
+    # One-time use: second pop returns None
+    assert db.pop_challenge("ch_1") is None
+
+
+def test_fgsm_perturbation_changes_pixels(webapp):
+    tools = webapp.tools
+    base = tools.render("K7M4P")
+    adv = webapp.engine.fgsm(base, 0.12)
+    assert adv.size == (tools.W, tools.H)
+    assert tools.psnr(base, adv) < 99.0
+
+
+def test_api_generate_and_verify_flow(webapp, monkeypatch):
+    monkeypatch.setattr(webapp.tools, "ocr", lambda _img: "WRONG")
+    monkeypatch.setattr(webapp.tools, "new_token", lambda n=5: "W9X4K")
+
+    client = webapp.app.test_client()
+
+    # 1. Health check
+    h = client.get("/api/health")
+    assert h.status_code == 200
+    assert h.get_json()["status"] == "ok"
+
+    # 2. Generate CAPTCHA
+    gen_res = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY})
+    assert gen_res.status_code == 200
+    gen_json = gen_res.get_json()
+    assert gen_json["ok"] is True
+    assert gen_json["image"].startswith("data:image/png;base64,")
+    assert gen_json["bot_blinded"] is True
+    challenge_id = gen_json["challenge_id"]
+
+    # 3. Verify with wrong secret key is rejected without consuming challenge
+    bad_sec = client.post(
+        "/api/verify",
+        json={
+            "secret_key": "wrong_secret",
+            "challenge_id": challenge_id,
+            "answer": "W9X4K",
+        },
+    )
+    assert bad_sec.status_code == 401
+
+    # 4. Verify with valid secret key and correct answer succeeds
+    ver_res = client.post(
+        "/api/verify",
+        json={
+            "secret_key": config.DEMO_SECRET_KEY,
+            "challenge_id": challenge_id,
+            "answer": "w9x4k",
+        },
+    )
+    assert ver_res.status_code == 200
+    assert ver_res.get_json()["success"] is True
+
+    # 5. Replay attack fails because challenge was deleted
+    replay = client.post(
+        "/api/verify",
+        json={
+            "secret_key": config.DEMO_SECRET_KEY,
+            "challenge_id": challenge_id,
+            "answer": "W9X4K",
+        },
+    )
+    assert replay.status_code == 404
+
+    # 6. Experiment was logged to SQLite
+    exps = webapp.db.fetch_experiments()
+    assert len(exps) == 1
+    assert exps[0]["human_ok"] == 1
+    assert exps[0]["bot_blinded"] == 1
+
+
+def _login(client, username: str, password: str):
+    return client.post(
+        "/login",
+        data={"username": username, "password": password},
+        follow_redirects=False,
+    )
+
+
+def test_origin_check_and_site_registration(webapp):
+    client = webapp.app.test_client()
+    assert _login(client, config.DEFAULT_CUSTOMER_USER, config.DEFAULT_CUSTOMER_PASS).status_code == 302
+
+    # Register a site restricted to example.com
+    reg = client.post(
+        "/register",
+        data={"name": "Example App", "domain": "example.com"},
+    )
+    assert reg.status_code == 200
+    sites = webapp.db.list_sites()
+    example_site = next(s for s in sites if s["name"] == "Example App")
+
+    # Request from disallowed origin returns 403
+    blocked = client.post(
+        "/api/generate",
+        json={"site_key": example_site["site_key"]},
+        headers={"Origin": "https://evil.test"},
+    )
+    assert blocked.status_code == 403
+
+
+def test_rate_limiter(webapp, monkeypatch):
+    monkeypatch.setattr(webapp.tools, "ocr", lambda _img: "FOOLED")
+    client = webapp.app.test_client()
+    webapp.api.RATE = 2
+
+    assert client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY}).status_code == 200
+    assert client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY}).status_code == 200
+    third = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY})
+    assert third.status_code == 429
+
+
+def test_role_based_login_access(webapp):
+    client = webapp.app.test_client()
+
+    # Unauthenticated portal routes redirect to /login
+    for path in ("/", "/gate", "/register", "/analytics"):
+        resp = client.get(path)
+        assert resp.status_code == 302
+        assert "/login" in resp.headers["Location"]
+
+    # Invalid login stays on /login with error message
+    bad = client.post("/login", data={"username": "customer", "password": "wrong"})
+    assert bad.status_code == 200
+    assert b"Invalid username/email or password" in bad.data
+
+    # Customer login: allowed /gate and /register, blocked on /analytics (403), analytics link hidden
+    cust_login = _login(client, config.DEFAULT_CUSTOMER_USER, config.DEFAULT_CUSTOMER_PASS)
+    assert cust_login.status_code == 302
+    gate_resp = client.get("/gate")
+    assert gate_resp.status_code == 200
+    assert b"Register Site" in gate_resp.data
+    assert b"/analytics" not in gate_resp.data
+    assert client.get("/register").status_code == 200
+    assert client.get("/analytics").status_code == 403
+    assert client.get("/database").status_code == 403
+
+    # Logout clears session
+    assert client.get("/logout").status_code == 302
+    assert client.get("/gate").status_code == 302
+
+    # Admin login: allowed all pages (/gate, /register, /analytics, /database)
+    admin_login = _login(client, config.DEFAULT_ADMIN_USER, config.DEFAULT_ADMIN_PASS)
+    assert admin_login.status_code == 302
+    admin_gate = client.get("/gate")
+    assert admin_gate.status_code == 200
+    assert b"/analytics" in admin_gate.data
+    assert b"/database" in admin_gate.data
+    assert client.get("/register").status_code == 200
+    assert client.get("/analytics").status_code == 200
+    db_page = client.get("/database")
+    assert db_page.status_code == 200
+    for tbl in (b"sites", b"challenges", b"experiments", b"users", b"email_logs"):
+        assert tbl in db_page.data
+
+
+def test_customer_signup_and_email_delivery(webapp, monkeypatch):
+    sent_messages = []
+
+    class DummySMTP:
+        def __init__(self, host, port, timeout=15):
+            self.host = host
+            self.port = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            sent_messages.append(msg)
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("SMTP_PASS", "app-secret")
+    monkeypatch.setattr("smtplib.SMTP", DummySMTP)
+
+    client = webapp.app.test_client()
+
+    # Mismatched passwords rejected
+    bad_pw = client.post(
+        "/signup",
+        data={
+            "username": "newcust",
+            "email": "newcust@example.com",
+            "password": "secret123",
+            "confirm_password": "different",
+        },
+    )
+    assert bad_pw.status_code == 200
+    assert b"Passwords do not match" in bad_pw.data
+
+    # Valid signup creates customer account, sends email, logs to email_logs, redirects to /login
+    ok = client.post(
+        "/signup",
+        data={
+            "username": "newcust",
+            "email": "NewCust@Example.com",
+            "password": "secret123",
+            "confirm_password": "secret123",
+        },
+        follow_redirects=True,
+    )
+    assert ok.status_code == 200
+    assert b"Confirmation email sent to newcust@example.com" in ok.data
+    assert len(sent_messages) == 1
+    assert sent_messages[0]["To"] == "newcust@example.com"
+
+    logs = webapp.db.fetch_email_logs()
+    assert len(logs) == 1
+    assert logs[0]["status"] == "sent"
+    assert logs[0]["recipient"] == "newcust@example.com"
+
+    # New customer can log in using their email address and sees Demo + Register (no Analytics)
+    login_resp = _login(client, "newcust@example.com", "secret123")
+    assert login_resp.status_code == 302
+    assert client.get("/gate").status_code == 200
+    assert client.get("/register").status_code == 200
+    assert client.get("/analytics").status_code == 403

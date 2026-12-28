@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Demo Customer Gate — AdverCAP{% endblock %}
+
+{% block content %}
+<div class="page-hero">
+  <div>
+    <div class="hero-eyebrow">FGSM Adversarial Protection · ResNet-18 + Tesseract OCR</div>
+    <h1>Demo Customer Gate</h1>
+    <p class="muted" style="margin:0;">
+      Experience how a protected third-party signup form defends against OCR bots while staying clear for humans.
+    </p>
+  </div>
+</div>
+
+<div class="grid-2">
+  <section class="card card-highlight">
+    <h2>Customer Signup Form</h2>
+    <p class="muted">
+      Protected by the embeddable <code>AdverCapWidget</code>.
+    </p>
+
+    {% if not tesseract_ok %}
+    <div class="alert alert-warning">
+      <strong>Tesseract OCR binary not detected.</strong> Install Tesseract-OCR on this machine to enable live bot testing and CAPTCHA generation.
+    </div>
+    {% endif %}
+
+    {% if result is not none %}
+      {% if result.success %}
+      <div class="alert alert-success">
+        <strong>Human Verified!</strong> Welcome, <code>{{ submitted_user or "Visitor" }}</code>.
+        Your response matched the FGSM-perturbed CAPTCHA (<code>ε={{ result.epsilon }}</code>,
+        bot blinded: <code>{{ result.bot_blinded }}</code>).
+      </div>
+      {% else %}
+      <div class="alert alert-danger">
+        <strong>Verification Failed!</strong>
+        {% if result.expired %}
+          Challenge expired (120s TTL). Please solve the new challenge.
+        {% else %}
+          Incorrect CAPTCHA text or invalid challenge ({{ result.error or "mismatch" }}).
+        {% endif %}
+      </div>
+      {% endif %}
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('gate') }}">
+      <label for="username">Username</label>
+      <input type="text" id="username" name="username" placeholder="e.g. ishita_shah" value="{{ submitted_user }}" required />
+
+      <label for="email">Email Address</label>
+      <input type="email" id="email" name="email" placeholder="you@example.com" required />
+
+      <div class="advercap-widget" data-site-key="{{ site_key }}"></div>
+
+      <button type="submit" style="width:100%;">Verify &amp; Create Account</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>How AdverCAP Protects This Form</h2>
+    <ol class="step-list">
+      <li class="step-item">
+        <span class="step-num">1</span>
+        <div><strong>Render Base CAPTCHA:</strong> Generates a random 5-character token and draws a clean, readable image.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">2</span>
+        <div><strong>PyTorch FGSM Loop:</strong> Computes input gradients via <code>ResNet18</code> + <code>CrossEntropyLoss</code> and adds subtle pixel perturbations across <code>EPS_SCHEDULE</code>.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">3</span>
+        <div><strong>Test-Before-Sending:</strong> Tests each image against <strong>Tesseract OCR</strong> in the backend. Only once the bot fails (or max epsilon is hit) is it sent to the visitor.</div>
+      </li>
+      <li class="step-item">
+        <span class="step-num">4</span>
+        <div><strong>One-Time Server Verify:</strong> Submits <code>secret_key</code>, <code>challenge_id</code>, and <code>answer</code> to <code>/api/verify</code>, consumes the challenge, and logs the outcome to SQLite.</div>
+      </li>
+    </ol>
+    <p class="muted" style="margin-top:1.1rem; margin-bottom:0;">
+      Want to embed AdverCAP on your own website?
+      <a href="{{ url_for('register') }}" style="color: var(--primary); font-weight:600;">Register your site here →</a>
+    </p>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='widget.js') }}" defer></script>
+{% endblock %}
