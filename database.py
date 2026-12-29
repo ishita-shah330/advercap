@@ -1,39 +1,66 @@
-"""SQLite persistence layer for AdverCAP (matches ER & Class Diagrams)."""
+"""Database persistence layer supporting local SQLite and cloud PostgreSQL (Neon)."""
 
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import hashlib
+import os
 import secrets
 import sqlite3
-from datetime import datetime, timezone
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import config
 
 
 class Database:
-    """Manages SQLite schema, hashing, challenges, sites, and experiment logs."""
+    """Manages schema, hashing, challenges, sites, users, email logs, and experiments."""
 
     DB: str = config.DB_PATH
 
-    def __init__(self, db_path: str | None = None) -> None:
+    def __init__(self, db_path: str | None = None, db_url: str | None = None) -> None:
         if db_path is not None:
             self.DB = db_path
+            self.db_url = ""
+            self.is_postgres = False
+        else:
+            self.DB = config.DB_PATH
+            raw_url = (
+                db_url
+                if db_url is not None
+                else os.environ.get("DATABASE_URL", config.DATABASE_URL)
+            ).strip()
+            if raw_url.startswith("postgres://"):
+                raw_url = "postgresql://" + raw_url[len("postgres://") :]
+            self.db_url = raw_url
+            self.is_postgres = raw_url.startswith("postgresql://")
 
-    def db(self) -> sqlite3.Connection:
-        """Open a SQLite connection with Row access and foreign keys enabled."""
+    def db(self):
+        """Open a database connection (PostgreSQL if DATABASE_URL is set, else SQLite)."""
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            return psycopg.connect(self.db_url, row_factory=dict_row, connect_timeout=10)
+
         conn = sqlite3.connect(self.DB)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
-        """Context manager that commits/rolls back AND closes the SQLite connection."""
+    def _tx(self) -> Iterator[Any]:
+        """Context manager that commits/rolls back and closes the database connection."""
         with closing(self.db()) as conn:
             with conn:
                 yield conn
+
+    def _exec(self, conn: Any, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        """Execute parameterized SQL using the active dialect's placeholder style."""
+        if self.is_postgres:
+            return conn.execute(sql.replace("?", "%s"), tuple(params))
+        return conn.execute(sql, tuple(params))
 
     @staticmethod
     def sha(s: str) -> str:
@@ -41,74 +68,88 @@ class Database:
         return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
     def init_db(self, seed_demo: bool = True) -> None:
-        """Create tables if missing and optionally seed the built-in demo site."""
-        with self._tx() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS sites (
-                    site_key    TEXT PRIMARY KEY,
-                    secret_hash TEXT NOT NULL,
-                    name        TEXT NOT NULL,
-                    domain      TEXT NOT NULL,
-                    created     TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS challenges (
-                    id          TEXT PRIMARY KEY,
-                    answer_hash TEXT NOT NULL,
-                    site_key    TEXT NOT NULL,
-                    epsilon     REAL NOT NULL,
-                    ocr_output  TEXT NOT NULL,
-                    blinded     INTEGER NOT NULL,
-                    expires     REAL NOT NULL,
-                    FOREIGN KEY (site_key) REFERENCES sites(site_key) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS experiments (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    token       TEXT NOT NULL,
-                    epsilon     REAL NOT NULL,
-                    ocr_output  TEXT NOT NULL,
-                    bot_blinded INTEGER NOT NULL,
-                    human_ok    INTEGER NOT NULL,
-                    site_key    TEXT NOT NULL,
-                    ts          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (site_key) REFERENCES sites(site_key) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS users (
-                    username      TEXT PRIMARY KEY,
-                    email         TEXT DEFAULT '',
-                    password_hash TEXT NOT NULL,
-                    role          TEXT NOT NULL CHECK (role IN ('customer', 'admin')),
-                    created       TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS email_logs (
-                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                    recipient TEXT NOT NULL,
-                    subject   TEXT NOT NULL,
-                    body      TEXT NOT NULL,
-                    status    TEXT NOT NULL,
-                    error     TEXT DEFAULT '',
-                    ts        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-                """
+        """Create tables if missing and optionally seed default demo site and accounts."""
+        id_col = (
+            "INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+            if self.is_postgres
+            else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        )
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS sites (
+                site_key    TEXT PRIMARY KEY,
+                secret_hash TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                domain      TEXT NOT NULL,
+                created     TEXT NOT NULL
             )
-            # Safe migration if existing database.db had users table without email column
-            cols = {
-                r["name"]
-                for r in conn.execute("PRAGMA table_info(users)").fetchall()
-            }
-            if "email" not in cols:
-                conn.execute("ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''")
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS challenges (
+                id          TEXT PRIMARY KEY,
+                answer_hash TEXT NOT NULL,
+                site_key    TEXT NOT NULL REFERENCES sites(site_key) ON DELETE CASCADE,
+                epsilon     DOUBLE PRECISION NOT NULL,
+                ocr_output  TEXT NOT NULL,
+                blinded     INTEGER NOT NULL,
+                expires     DOUBLE PRECISION NOT NULL
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS experiments (
+                id          {id_col},
+                token       TEXT NOT NULL,
+                epsilon     DOUBLE PRECISION NOT NULL,
+                ocr_output  TEXT NOT NULL,
+                bot_blinded INTEGER NOT NULL,
+                human_ok    INTEGER NOT NULL,
+                site_key    TEXT NOT NULL REFERENCES sites(site_key) ON DELETE CASCADE,
+                ts          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                username      TEXT PRIMARY KEY,
+                email         TEXT DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role          TEXT NOT NULL CHECK (role IN ('customer', 'admin')),
+                created       TEXT NOT NULL
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS email_logs (
+                id        {id_col},
+                recipient TEXT NOT NULL,
+                subject   TEXT NOT NULL,
+                body      TEXT NOT NULL,
+                status    TEXT NOT NULL,
+                error     TEXT DEFAULT '',
+                ts        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ]
+
+        with self._tx() as conn:
+            for stmt in statements:
+                self._exec(conn, stmt)
+
+            if not self.is_postgres:
+                cols = {
+                    r["name"]
+                    for r in self._exec(conn, "PRAGMA table_info(users)").fetchall()
+                }
+                if "email" not in cols:
+                    self._exec(conn, "ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''")
+
             if seed_demo:
-                existing = conn.execute(
+                existing = self._exec(
+                    conn,
                     "SELECT 1 FROM sites WHERE site_key = ?",
                     (config.DEMO_SITE_KEY,),
                 ).fetchone()
                 if not existing:
-                    conn.execute(
+                    self._exec(
+                        conn,
                         """
                         INSERT INTO sites (site_key, secret_hash, name, domain, created)
                         VALUES (?, ?, ?, ?, ?)
@@ -123,7 +164,7 @@ class Database:
                     )
                 self._seed_default_users(conn)
 
-    def _seed_default_users(self, conn: sqlite3.Connection) -> None:
+    def _seed_default_users(self, conn: Any) -> None:
         """Seed default customer and admin accounts if they do not already exist."""
         defaults = [
             (config.DEFAULT_CUSTOMER_USER, config.DEFAULT_CUSTOMER_EMAIL, config.DEFAULT_CUSTOMER_PASS, "customer"),
@@ -131,12 +172,14 @@ class Database:
         ]
         now_iso = datetime.now(timezone.utc).isoformat()
         for username, email, password, role in defaults:
-            row = conn.execute(
+            row = self._exec(
+                conn,
                 "SELECT username, email FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
             if not row:
-                conn.execute(
+                self._exec(
+                    conn,
                     """
                     INSERT INTO users (username, email, password_hash, role, created)
                     VALUES (?, ?, ?, ?, ?)
@@ -144,7 +187,8 @@ class Database:
                     (username, email, self.sha(password), role, now_iso),
                 )
             elif not (row["email"] or "").strip():
-                conn.execute(
+                self._exec(
+                    conn,
                     "UPDATE users SET email = ? WHERE username = ?",
                     (email, username),
                 )
@@ -156,21 +200,24 @@ class Database:
         created = datetime.now(timezone.utc).isoformat()
 
         with self._tx() as conn:
-            dup_user = conn.execute(
+            dup_user = self._exec(
+                conn,
                 "SELECT 1 FROM users WHERE lower(username) = lower(?)",
                 (clean_user,),
             ).fetchone()
             if dup_user:
                 raise ValueError("Username is already taken.")
 
-            dup_email = conn.execute(
+            dup_email = self._exec(
+                conn,
                 "SELECT 1 FROM users WHERE lower(email) = lower(?) AND email != ''",
                 (clean_email,),
             ).fetchone()
             if dup_email:
                 raise ValueError("An account with this email already exists.")
 
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 INSERT INTO users (username, email, password_hash, role, created)
                 VALUES (?, ?, ?, 'customer', ?)
@@ -191,7 +238,8 @@ class Database:
         if not clean_ident or not password:
             return None
         with self._tx() as conn:
-            row = conn.execute(
+            row = self._exec(
+                conn,
                 """
                 SELECT username, email, password_hash, role
                 FROM users
@@ -217,7 +265,8 @@ class Database:
     ) -> None:
         """Persist outbound/simulated email records for audit and debugging."""
         with self._tx() as conn:
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 INSERT INTO email_logs (recipient, subject, body, status, error)
                 VALUES (?, ?, ?, ?, ?)
@@ -228,51 +277,12 @@ class Database:
     def fetch_email_logs(self, limit: int = 25) -> list[dict[str, Any]]:
         """Retrieve recent email dispatch logs."""
         with self._tx() as conn:
-            rows = conn.execute(
+            rows = self._exec(
+                conn,
                 "SELECT id, recipient, subject, status, error, ts FROM email_logs ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
-
-    def get_live_snapshot(self, row_limit: int = 50) -> dict[str, Any]:
-        """Return live schema, row counts, and sample rows for all SQLite tables."""
-        import os
-
-        table_order = ["sites", "challenges", "experiments", "users", "email_logs"]
-        tables_data: list[dict[str, Any]] = []
-
-        with self._tx() as conn:
-            existing = {
-                r["name"]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            }
-            ordered = [t for t in table_order if t in existing] + sorted(existing - set(table_order))
-
-            for tbl in ordered:
-                cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-                count = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
-                order_col = "id DESC" if "id" in cols else "rowid DESC"
-                rows = conn.execute(
-                    f"SELECT * FROM {tbl} ORDER BY {order_col} LIMIT ?",
-                    (row_limit,),
-                ).fetchall()
-                tables_data.append(
-                    {
-                        "name": tbl,
-                        "columns": cols,
-                        "count": count,
-                        "rows": [dict(r) for r in rows],
-                    }
-                )
-
-        size_bytes = os.path.getsize(self.DB) if os.path.exists(self.DB) else 0
-        return {
-            "db_path": os.path.abspath(self.DB),
-            "size_kb": round(size_bytes / 1024.0, 2),
-            "tables": tables_data,
-        }
 
     def register_site(self, name: str, domain: str) -> dict[str, str]:
         """Register a new customer website and return generated site_key and secret_key."""
@@ -281,7 +291,8 @@ class Database:
         created = datetime.now(timezone.utc).isoformat()
 
         with self._tx() as conn:
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 INSERT INTO sites (site_key, secret_hash, name, domain, created)
                 VALUES (?, ?, ?, ?, ?)
@@ -300,7 +311,8 @@ class Database:
     def get_site(self, site_key: str) -> dict[str, Any] | None:
         """Fetch a registered site record by site_key."""
         with self._tx() as conn:
-            row = conn.execute(
+            row = self._exec(
+                conn,
                 "SELECT site_key, secret_hash, name, domain, created FROM sites WHERE site_key = ?",
                 (site_key,),
             ).fetchone()
@@ -309,8 +321,9 @@ class Database:
     def list_sites(self) -> list[dict[str, Any]]:
         """Return all registered sites (excluding secret hashes)."""
         with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT site_key, name, domain, created FROM sites ORDER BY created DESC"
+            rows = self._exec(
+                conn,
+                "SELECT site_key, name, domain, created FROM sites ORDER BY created DESC",
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -326,7 +339,8 @@ class Database:
     ) -> None:
         """Persist an issued challenge with a hashed answer."""
         with self._tx() as conn:
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 INSERT INTO challenges (id, answer_hash, site_key, epsilon, ocr_output, blinded, expires)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -345,7 +359,8 @@ class Database:
     def pop_challenge(self, challenge_id: str) -> dict[str, Any] | None:
         """Atomically retrieve and delete a challenge for one-time verification."""
         with self._tx() as conn:
-            row = conn.execute(
+            row = self._exec(
+                conn,
                 """
                 SELECT id, answer_hash, site_key, epsilon, ocr_output, blinded, expires
                 FROM challenges
@@ -354,14 +369,42 @@ class Database:
                 (challenge_id,),
             ).fetchone()
             if row:
-                conn.execute("DELETE FROM challenges WHERE id = ?", (challenge_id,))
+                self._exec(conn, "DELETE FROM challenges WHERE id = ?", (challenge_id,))
         return dict(row) if row else None
+
+    def consume_challenge_for_verify(
+        self,
+        challenge_id: str,
+        secret_key: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Verify site secret and atomically consume a challenge for /api/verify."""
+        with self._tx() as conn:
+            row = self._exec(
+                conn,
+                """
+                SELECT c.id, c.answer_hash, c.site_key, c.epsilon, c.ocr_output,
+                       c.blinded, c.expires, s.secret_hash
+                FROM challenges c
+                JOIN sites s ON s.site_key = c.site_key
+                WHERE c.id = ?
+                """,
+                (challenge_id,),
+            ).fetchone()
+
+            if not row:
+                return None, "challenge_not_found_or_used"
+
+            if self.sha(secret_key) != row["secret_hash"]:
+                return None, "invalid_secret_key"
+
+            self._exec(conn, "DELETE FROM challenges WHERE id = ?", (challenge_id,))
+            return dict(row), None
 
     def prune_expired_challenges(self, now_ts: float) -> int:
         """Delete expired challenges from the challenges table."""
         with self._tx() as conn:
-            cur = conn.execute("DELETE FROM challenges WHERE expires < ?", (now_ts,))
-            return cur.rowcount
+            cur = self._exec(conn, "DELETE FROM challenges WHERE expires < ?", (now_ts,))
+            return int(cur.rowcount or 0)
 
     def log_experiment(
         self,
@@ -374,7 +417,8 @@ class Database:
     ) -> None:
         """Insert a verification or benchmark trial into the experiments table."""
         with self._tx() as conn:
-            conn.execute(
+            self._exec(
+                conn,
                 """
                 INSERT INTO experiments (token, epsilon, ocr_output, bot_blinded, human_ok, site_key)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -403,5 +447,90 @@ class Database:
         params.append(limit)
 
         with self._tx() as conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = self._exec(conn, query, params).fetchall()
         return [dict(r) for r in rows]
+
+    def get_live_snapshot(self, row_limit: int = 50) -> dict[str, Any]:
+        """Return live schema, row counts, and sample rows for all database tables."""
+        table_order = ["sites", "challenges", "experiments", "users", "email_logs"]
+        tables_data: list[dict[str, Any]] = []
+
+        with self._tx() as conn:
+            if self.is_postgres:
+                existing = {
+                    r["name"]
+                    for r in self._exec(
+                        conn,
+                        "SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'",
+                    ).fetchall()
+                }
+            else:
+                existing = {
+                    r["name"]
+                    for r in self._exec(
+                        conn,
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    ).fetchall()
+                }
+
+            ordered = [t for t in table_order if t in existing] + sorted(existing - set(table_order))
+
+            for tbl in ordered:
+                if self.is_postgres:
+                    cols = [
+                        r["name"]
+                        for r in self._exec(
+                            conn,
+                            """
+                            SELECT column_name AS name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = ?
+                            ORDER BY ordinal_position
+                            """,
+                            (tbl,),
+                        ).fetchall()
+                    ]
+                    count_row = self._exec(conn, f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+                    count = int(count_row["cnt"])
+                    order_col = (
+                        "id DESC"
+                        if "id" in cols
+                        else ("created DESC" if "created" in cols else ("expires DESC" if "expires" in cols else "1"))
+                    )
+                else:
+                    cols = [r["name"] for r in self._exec(conn, f"PRAGMA table_info({tbl})").fetchall()]
+                    count_row = self._exec(conn, f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+                    count = int(count_row["cnt"])
+                    order_col = "id DESC" if "id" in cols else "rowid DESC"
+
+                rows = self._exec(
+                    conn,
+                    f"SELECT * FROM {tbl} ORDER BY {order_col} LIMIT ?",
+                    (row_limit,),
+                ).fetchall()
+                tables_data.append(
+                    {
+                        "name": tbl,
+                        "columns": cols,
+                        "count": count,
+                        "rows": [dict(r) for r in rows],
+                    }
+                )
+
+            if self.is_postgres:
+                size_row = self._exec(conn, "SELECT pg_database_size(current_database()) AS sz").fetchone()
+                size_bytes = int(size_row["sz"] or 0)
+                parsed = urlparse(self.db_url)
+                db_location = f"{parsed.hostname or 'postgres'}/{parsed.path.lstrip('/')}"
+                engine_label = "PostgreSQL (Cloud Persistent)"
+            else:
+                size_bytes = os.path.getsize(self.DB) if os.path.exists(self.DB) else 0
+                db_location = os.path.abspath(self.DB)
+                engine_label = "SQLite 3"
+
+        return {
+            "engine": engine_label,
+            "db_path": db_location,
+            "size_kb": round(size_bytes / 1024.0, 2),
+            "tables": tables_data,
+        }

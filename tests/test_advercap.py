@@ -342,6 +342,31 @@ def test_analytics_csv_and_chart_exports(webapp):
         }.issubset(names)
 
 
+def test_postgres_url_detection_and_placeholder_translation(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:secret@ep-demo.neon.tech/neondb?sslmode=require")
+    pg_db = Database()
+    assert pg_db.is_postgres is True
+    assert pg_db.db_url.startswith("postgresql://")
+
+    captured = []
+
+    class FakeConn:
+        def execute(self, sql, params=()):
+            captured.append((sql, params))
+            return None
+
+    pg_db._exec(FakeConn(), "SELECT * FROM sites WHERE site_key = ? AND name = ?", ("k1", "n1"))
+    assert captured == [("SELECT * FROM sites WHERE site_key = %s AND name = %s", ("k1", "n1"))]
+
+    # Explicit db_path still uses isolated SQLite even when DATABASE_URL is set
+    local_db = Database(db_path=str(tmp_path / "local.db"))
+    assert local_db.is_postgres is False
+    local_db.init_db(seed_demo=True)
+    snap = local_db.get_live_snapshot()
+    assert snap["engine"] == "SQLite 3"
+    assert len(snap["tables"]) == 5
+
+
 def test_https_webhook_email_delivery(webapp, monkeypatch):
     posted = []
 

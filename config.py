@@ -26,6 +26,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 DB_PATH = os.environ.get("ADVERCAP_DB_PATH", os.path.join(BASE_DIR, "database.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 CHARTS_DIR = os.path.join(BASE_DIR, "static", "charts")
 
 # ApiService constants (matches Class Diagram)

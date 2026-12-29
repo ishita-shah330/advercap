@@ -148,26 +148,11 @@ class ApiService:
         if not secret_key or not challenge_id:
             return {"ok": False, "success": False, "error": "missing_credentials_or_challenge"}, 400
 
-        with self.db._tx() as conn:
-            row = conn.execute(
-                """
-                SELECT c.id, c.answer_hash, c.site_key, c.epsilon, c.ocr_output,
-                       c.blinded, c.expires, s.secret_hash
-                FROM challenges c
-                JOIN sites s ON s.site_key = c.site_key
-                WHERE c.id = ?
-                """,
-                (challenge_id,),
-            ).fetchone()
-
-            if not row:
-                return {"ok": False, "success": False, "error": "challenge_not_found_or_used"}, 404
-
-            if self.db.sha(secret_key) != row["secret_hash"]:
-                return {"ok": False, "success": False, "error": "invalid_secret_key"}, 401
-
-            # One-time challenge consumption (find, delete, and log)
-            conn.execute("DELETE FROM challenges WHERE id = ?", (challenge_id,))
+        row, err = self.db.consume_challenge_for_verify(challenge_id=challenge_id, secret_key=secret_key)
+        if err == "challenge_not_found_or_used":
+            return {"ok": False, "success": False, "error": err}, 404
+        if err == "invalid_secret_key":
+            return {"ok": False, "success": False, "error": err}, 401
 
         now = time.time()
         expired = now > float(row["expires"])

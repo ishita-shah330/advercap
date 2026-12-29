@@ -1,13 +1,13 @@
 {% extends "base.html" %}
-{% block title %}Live SQLite Database — AdverCAP{% endblock %}
+{% block title %}Live Database — AdverCAP{% endblock %}
 
 {% block content %}
 <div class="page-hero">
   <div>
-    <div class="hero-eyebrow">Admin SQLite 3 Inspector · Live Storage</div>
-    <h1>Live Database (<code>database.db</code>)</h1>
+    <div class="hero-eyebrow">Admin {{ snapshot.engine }} Inspector · Live Storage</div>
+    <h1>Live Database</h1>
     <p class="muted" style="margin:0;">
-      File: <code>{{ snapshot.db_path }}</code> · Size: <strong>{{ snapshot.size_kb }} KB</strong>
+      Location: <code>{{ snapshot.db_path }}</code> · Size: <strong>{{ snapshot.size_kb }} KB</strong>
     </p>
   </div>
   <a class="btn" href="{{ url_for('live_database') }}">↻ Refresh Live Data</a>
