@@ -290,3 +290,32 @@ def test_customer_signup_and_email_delivery(webapp, monkeypatch):
     assert client.get("/gate").status_code == 200
     assert client.get("/register").status_code == 200
     assert client.get("/analytics").status_code == 403
+
+
+def test_https_webhook_email_delivery(webapp, monkeypatch):
+    posted = []
+
+    def fake_post_json(url, payload, headers=None):
+        posted.append((url, payload))
+        return 200, '{"ok": true}'
+
+    monkeypatch.setenv("EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/test/exec")
+    monkeypatch.setenv("EMAIL_WEBHOOK_SECRET", "my_secret")
+    monkeypatch.setattr("mailer._post_json", fake_post_json)
+
+    client = webapp.app.test_client()
+    ok = client.post(
+        "/signup",
+        data={
+            "username": "webuser",
+            "email": "webuser@example.com",
+            "password": "secret123",
+            "confirm_password": "secret123",
+        },
+        follow_redirects=True,
+    )
+    assert ok.status_code == 200
+    assert b"Confirmation email sent to webuser@example.com" in ok.data
+    assert len(posted) == 1
+    assert posted[0][1]["to"] == "webuser@example.com"
+    assert posted[0][1]["secret"] == "my_secret"
