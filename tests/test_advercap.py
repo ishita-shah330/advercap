@@ -292,6 +292,56 @@ def test_customer_signup_and_email_delivery(webapp, monkeypatch):
     assert client.get("/analytics").status_code == 403
 
 
+def test_analytics_csv_and_chart_exports(webapp):
+    import io
+    import zipfile
+
+    webapp.db.log_experiment("AB12C", 0.0, "AB12C", 0, 1, config.DEMO_SITE_KEY)
+    webapp.db.log_experiment("XY98Z", 0.12, "X7982", 1, 1, config.DEMO_SITE_KEY)
+
+    client = webapp.app.test_client()
+
+    # Customer cannot access exports (403)
+    assert _login(client, config.DEFAULT_CUSTOMER_USER, config.DEFAULT_CUSTOMER_PASS).status_code == 302
+    assert client.get("/analytics/export/experiments.csv").status_code == 403
+    assert client.get("/analytics/export/summary.csv").status_code == 403
+    assert client.get("/analytics/export/chart/security_vs_usability.png").status_code == 403
+    assert client.get("/analytics/export/report_bundle.zip").status_code == 403
+    client.get("/logout")
+
+    # Admin can download CSVs, PNG charts, and ZIP bundle
+    assert _login(client, config.DEFAULT_ADMIN_USER, config.DEFAULT_ADMIN_PASS).status_code == 302
+    assert client.get("/analytics").status_code == 200
+
+    exp_csv = client.get("/analytics/export/experiments.csv")
+    assert exp_csv.status_code == 200
+    assert "text/csv" in exp_csv.content_type
+    assert b"AB12C" in exp_csv.data
+    assert b"XY98Z" in exp_csv.data
+
+    sum_csv = client.get("/analytics/export/summary.csv")
+    assert sum_csv.status_code == 200
+    assert b"epsilon,trials,bot_failure_rate,human_validation_rate" in sum_csv.data
+    assert b"0.12,1,100.0,100.0" in sum_csv.data
+
+    chart_png = client.get("/analytics/export/chart/security_vs_usability.png")
+    assert chart_png.status_code == 200
+    assert chart_png.data.startswith(b"\x89PNG")
+
+    assert client.get("/analytics/export/chart/../../secret.txt").status_code == 404
+
+    bundle = client.get("/analytics/export/report_bundle.zip")
+    assert bundle.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(bundle.data)) as zf:
+        names = set(zf.namelist())
+        assert {
+            "advercap_experiments.csv",
+            "advercap_epsilon_summary.csv",
+            "security_vs_usability.png",
+            "bot_failure_by_epsilon.png",
+        }.issubset(names)
+
+
 def test_https_webhook_email_delivery(webapp, monkeypatch):
     posted = []
 

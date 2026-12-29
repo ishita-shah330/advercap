@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict, deque
+import csv
 from functools import wraps
 import io
 import os
@@ -11,8 +12,9 @@ import secrets
 import time
 from typing import Any
 from urllib.parse import urlparse
+import zipfile
 
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 import pandas as pd
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -313,6 +315,26 @@ class WebApp:
         def analytics():
             return self.analytics()
 
+        @app.route("/analytics/export/experiments.csv", methods=["GET"])
+        @require_roles("admin")
+        def export_experiments_csv():
+            return self.export_experiments_csv()
+
+        @app.route("/analytics/export/summary.csv", methods=["GET"])
+        @require_roles("admin")
+        def export_summary_csv():
+            return self.export_summary_csv()
+
+        @app.route("/analytics/export/chart/<filename>", methods=["GET"])
+        @require_roles("admin")
+        def export_chart(filename: str):
+            return self.export_chart(filename)
+
+        @app.route("/analytics/export/report_bundle.zip", methods=["GET"])
+        @require_roles("admin")
+        def export_report_bundle():
+            return self.export_report_bundle()
+
         @app.route("/database", methods=["GET"])
         @require_roles("admin")
         def live_database():
@@ -456,6 +478,30 @@ class WebApp:
             server_origin=server_origin,
         )
 
+    @staticmethod
+    def _build_analytics_frames(rows: list[dict[str, Any]]) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Return (raw_experiments_df, per_epsilon_summary_df) from experiment rows."""
+        df = pd.DataFrame(rows)
+        grouped = (
+            df.groupby("epsilon", as_index=False)
+            .agg(
+                trials=("id", "count"),
+                bot_failure_rate=("bot_blinded", lambda s: round(float(s.mean() * 100.0), 2)),
+                human_validation_rate=("human_ok", lambda s: round(float(s.mean() * 100.0), 2)),
+            )
+            .sort_values("epsilon")
+        )
+        return df, grouped
+
+    @staticmethod
+    def _rows_to_csv_bytes(rows: list[dict[str, Any]], fieldnames: list[str]) -> bytes:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
+        return buf.getvalue().encode("utf-8")
+
     def analytics(self):
         """Analytics dashboard showing bot failure rate, human validation rate, and plots."""
         benchmark_msg = None
@@ -486,20 +532,10 @@ class WebApp:
 
         chart_files = []
         if rows:
-            df = pd.DataFrame(rows)
+            df, grouped = self._build_analytics_frames(rows)
             stats["bot_failure_rate"] = round(float(df["bot_blinded"].mean() * 100.0), 2)
             stats["human_validation_rate"] = round(float(df["human_ok"].mean() * 100.0), 2)
             stats["avg_epsilon"] = round(float(df["epsilon"].mean()), 4)
-
-            grouped = (
-                df.groupby("epsilon", as_index=False)
-                .agg(
-                    trials=("id", "count"),
-                    bot_failure_rate=("bot_blinded", lambda s: round(float(s.mean() * 100.0), 2)),
-                    human_validation_rate=("human_ok", lambda s: round(float(s.mean() * 100.0), 2)),
-                )
-                .sort_values("epsilon")
-            )
             stats["by_epsilon"] = grouped.to_dict(orient="records")
             chart_files = generate_charts(df, out_dir=config.CHARTS_DIR)
 
@@ -511,6 +547,82 @@ class WebApp:
             chart_files=chart_files,
             benchmark_msg=benchmark_msg,
             tesseract_ok=self.tools.tesseract_available,
+        )
+
+    def export_experiments_csv(self):
+        """Download full experiments table as CSV."""
+        rows = self.db.fetch_experiments(limit=5000)
+        cols = ["id", "token", "epsilon", "ocr_output", "bot_blinded", "human_ok", "site_key", "ts"]
+        data = self._rows_to_csv_bytes(rows, cols)
+        return Response(
+            data,
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=advercap_experiments.csv"},
+        )
+
+    def export_summary_csv(self):
+        """Download per-epsilon summary metrics as CSV."""
+        rows = self.db.fetch_experiments(limit=5000)
+        cols = ["epsilon", "trials", "bot_failure_rate", "human_validation_rate"]
+        summary_rows: list[dict[str, Any]] = []
+        if rows:
+            _, grouped = self._build_analytics_frames(rows)
+            summary_rows = grouped.to_dict(orient="records")
+        data = self._rows_to_csv_bytes(summary_rows, cols)
+        return Response(
+            data,
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=advercap_epsilon_summary.csv"},
+        )
+
+    def export_chart(self, filename: str):
+        """Download an analytics chart PNG as an attachment."""
+        allowed = {"security_vs_usability.png", "bot_failure_by_epsilon.png"}
+        if filename not in allowed:
+            return jsonify({"error": "chart_not_found"}), 404
+
+        chart_path = os.path.join(config.CHARTS_DIR, filename)
+        if not os.path.isfile(chart_path):
+            rows = self.db.fetch_experiments(limit=2000)
+            if not rows:
+                return jsonify({"error": "no_experiment_data"}), 404
+            df, _ = self._build_analytics_frames(rows)
+            generate_charts(df, out_dir=config.CHARTS_DIR)
+
+        return send_from_directory(
+            config.CHARTS_DIR,
+            filename,
+            as_attachment=True,
+            download_name=filename,
+        )
+
+    def export_report_bundle(self):
+        """Download both CSV tables and generated PNG charts together in one ZIP."""
+        rows = self.db.fetch_experiments(limit=5000)
+        exp_cols = ["id", "token", "epsilon", "ocr_output", "bot_blinded", "human_ok", "site_key", "ts"]
+        sum_cols = ["epsilon", "trials", "bot_failure_rate", "human_validation_rate"]
+
+        summary_rows: list[dict[str, Any]] = []
+        chart_files: list[str] = []
+        if rows:
+            df, grouped = self._build_analytics_frames(rows)
+            summary_rows = grouped.to_dict(orient="records")
+            chart_files = generate_charts(df, out_dir=config.CHARTS_DIR)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("advercap_experiments.csv", self._rows_to_csv_bytes(rows, exp_cols))
+            zf.writestr("advercap_epsilon_summary.csv", self._rows_to_csv_bytes(summary_rows, sum_cols))
+            for fname in chart_files:
+                fpath = os.path.join(config.CHARTS_DIR, fname)
+                if os.path.isfile(fpath):
+                    zf.write(fpath, arcname=fname)
+        buf.seek(0)
+
+        return Response(
+            buf.getvalue(),
+            mimetype="application/zip",
+            headers={"Content-Disposition": "attachment; filename=advercap_report_bundle.zip"},
         )
 
     def live_database(self):

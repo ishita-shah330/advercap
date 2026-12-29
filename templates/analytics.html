@@ -10,12 +10,19 @@
       Measure Tesseract OCR bot failure rates against human validation rates across FGSM epsilon levels.
     </p>
   </div>
-  <form method="POST" action="{{ url_for('analytics') }}" style="display:flex; gap:0.65rem; align-items:center;">
-    <input type="hidden" name="action" value="run_benchmark" />
-    <label for="samples" style="margin:0; white-space:nowrap;">Samples/ε:</label>
-    <input type="number" id="samples" name="samples" value="3" min="1" max="10" style="width:74px; margin:0;" />
-    <button type="submit">Run OCR Benchmark</button>
-  </form>
+  <div style="display:flex; gap:0.65rem; align-items:center; flex-wrap:wrap;">
+    <form method="POST" action="{{ url_for('analytics') }}" style="display:flex; gap:0.65rem; align-items:center;">
+      <input type="hidden" name="action" value="run_benchmark" />
+      <label for="samples" style="margin:0; white-space:nowrap;">Samples/ε:</label>
+      <input type="number" id="samples" name="samples" value="3" min="1" max="10" style="width:74px; margin:0;" />
+      <button type="submit">Run OCR Benchmark</button>
+    </form>
+    {% if stats.total > 0 %}
+    <a class="btn btn-secondary" href="{{ url_for('export_experiments_csv') }}">⬇ Experiments CSV</a>
+    <a class="btn btn-secondary" href="{{ url_for('export_summary_csv') }}">⬇ Summary CSV</a>
+    <a class="btn" href="{{ url_for('export_report_bundle') }}">⬇ All CSVs &amp; Graphs (.zip)</a>
+    {% endif %}
+  </div>
 </div>
 
 {% if benchmark_msg %}
@@ -50,6 +57,12 @@
 <div class="grid-2">
   {% for fname in chart_files %}
   <section class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; margin-bottom:0.75rem; flex-wrap:wrap;">
+      <h3 style="margin:0; font-size:0.98rem;">
+        {{ "Security vs. Human Usability Curve" if fname == "security_vs_usability.png" else "Bot Failure Rate by Epsilon" }}
+      </h3>
+      <a class="btn btn-secondary btn-sm" href="{{ url_for('export_chart', filename=fname) }}">⬇ Download PNG</a>
+    </div>
     <img class="chart-img" src="{{ url_for('static', filename='charts/' + fname) }}?v={{ stats.total }}" alt="{{ fname }}" />
   </section>
   {% endfor %}
@@ -57,7 +70,12 @@
 {% endif %}
 
 <section class="card">
-  <h2>Breakdown by Epsilon Level</h2>
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; margin-bottom:0.75rem; flex-wrap:wrap;">
+    <h2 style="margin:0;">Breakdown by Epsilon Level</h2>
+    {% if stats.by_epsilon %}
+    <a class="btn btn-secondary btn-sm" href="{{ url_for('export_summary_csv') }}">⬇ Download Summary CSV</a>
+    {% endif %}
+  </div>
   {% if stats.by_epsilon %}
   <div class="table-wrap">
     <table>
@@ -87,7 +105,12 @@
 </section>
 
 <section class="card">
-  <h2>Recent Experiment Records</h2>
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; margin-bottom:0.75rem; flex-wrap:wrap;">
+    <h2 style="margin:0;">Recent Experiment Records</h2>
+    {% if recent_rows %}
+    <a class="btn btn-secondary btn-sm" href="{{ url_for('export_experiments_csv') }}">⬇ Download Full Experiments CSV</a>
+    {% endif %}
+  </div>
   {% if recent_rows %}
   <div class="table-wrap">
     <table>
