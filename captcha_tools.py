@@ -131,17 +131,17 @@ class CaptchaTools:
             self._color_at_luminance((248, 68, 138), lum_center),
             self._color_at_luminance((255, 128, 42), lum_center),
         ]
-        for _ in range(20):
+        for _ in range(18):
             cx = random.uniform(-10, self.W + 10)
             cy = random.uniform(-6, self.H + 6)
-            rx = random.uniform(10, 22)
-            ry = random.uniform(8, 17)
-            col = (*random.choice(blotch_colors), random.randint(85, 130))
+            rx = random.uniform(10, 19)
+            ry = random.uniform(8, 15)
+            col = (*random.choice(blotch_colors), random.randint(85, 118))
             blotch_draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=col)
 
         # Soften blotches so they break color thresholding without obscuring foreground edges
         blotch_np = np.array(blotch_layer)
-        blotch_np = cv2.GaussianBlur(blotch_np, (13, 13), 3.6)
+        blotch_np = cv2.GaussianBlur(blotch_np, (15, 15), 4.0)
         comp = bg_img.convert("RGBA")
         comp.alpha_composite(Image.fromarray(blotch_np, mode="RGBA"))
         return comp.convert("RGB")
@@ -150,34 +150,32 @@ class CaptchaTools:
         self,
         draw: ImageDraw.ImageDraw,
         palette: list[tuple[int, int, int]],
-        count: int = 3,
+        count: int = 2,
     ) -> None:
         """
-        Draw 3 dashed/hatched distractor curves (~70% of font stroke width: 3-4px)
-        using mixed warm/cool hues matching character luminance.
+        Draw 2 dashed/hatched distractor curves (~2-3px) using mixed hues
+        so they blend with text rhythm without obscuring character shapes.
         """
         for _ in range(count):
-            col = (*random.choice(palette), random.randint(195, 230))
-            width = random.choice([3, 4])
-            # Build dense polyline points along a smooth wave
+            col = (*random.choice(palette), random.randint(145, 180))
+            width = random.choice([2, 3])
             anchors_x = np.linspace(-6, self.W + 6, 7)
-            y = random.uniform(12, self.H - 12)
+            y = random.uniform(14, self.H - 14)
             anchors_y = [y]
             for _ in range(6):
-                y = float(np.clip(y + random.uniform(-18, 18), 8, self.H - 8))
+                y = float(np.clip(y + random.uniform(-16, 16), 8, self.H - 8))
                 anchors_y.append(y)
 
             dense_x = np.linspace(-6, self.W + 6, 65)
             dense_y = np.interp(dense_x, anchors_x, anchors_y)
 
-            # Render as dashed segments (60/40 duty cycle: ~9px dash, ~6px gap)
             idx = 0
             while idx < len(dense_x) - 1:
                 dash_end = min(len(dense_x) - 1, idx + random.randint(3, 5))
                 seg = [(float(dense_x[j]), float(dense_y[j])) for j in range(idx, dash_end + 1)]
                 if len(seg) >= 2:
                     draw.line(seg, fill=col, width=width, joint="curve")
-                idx = dash_end + random.randint(2, 3)
+                idx = dash_end + random.randint(3, 4)
 
     def _apply_diagonal_hatch(self, fg_layer: Image.Image, phase: int = 0) -> Image.Image:
         """
@@ -187,98 +185,92 @@ class CaptchaTools:
         fg_np = np.array(fg_layer)
         yy, xx = np.indices((self.H, self.W))
         hatch = (((xx + yy + phase * 2) % 5) < 3).astype(np.float32)
-        hatch = cv2.GaussianBlur(hatch, (3, 3), 0.35)
+        hatch = cv2.GaussianBlur(hatch, (3, 3), 0.3)
         hatched = fg_np.copy()
         hatched[..., 3] = np.clip(fg_np[..., 3].astype(np.float32) * hatch, 0, 255).astype(np.uint8)
         return Image.fromarray(hatched, mode="RGBA")
 
     def render_layers(self, token: str) -> tuple[Image.Image, Image.Image, list[tuple[int, int, int]]]:
         """
-        Render (background_rgb, warped_text_rgba, mixed_palette) with:
-        - Edge-touching proportional kerning (-1px to +1px overlap)
-        - Mixed warm + cool cyan/purple segments inside characters
-        - Mixed warm blotches in cool background (defeats Red > Blue / HSV filters)
-        - Dashed distractor curves at ~70% font stroke width (3-4px)
+        Render (background_rgb, warped_text_rgba, mixed_palette) balancing crisp
+        human legibility with anti-VLM / anti-color-filter defenses.
         """
-        lum_center = random.uniform(120.0, 128.0)
+        lum_center = random.uniform(118.0, 126.0)
 
         warm_seeds = [
             (255, 76, 52),   # vivid coral-red
-            (255, 124, 30),  # bright tangerine
+            (255, 132, 28),  # bright amber-orange
             (248, 56, 138),  # vivid magenta-pink
         ]
-        cool_seeds = [
-            (46, 178, 210),  # bright cyan-teal
-            (148, 92, 232),  # vivid violet-purple
+        # Distinct violet/indigo accents (B > R so Red > Blue filters drop glyph bands)
+        accent_cool_seeds = [
+            (142, 74, 248),  # vivid royal-violet
+            (92, 116, 246),  # bright periwinkle-indigo
         ]
         warm_palette = [
-            self._color_at_luminance(seed, random.uniform(114.0, 138.0))
+            self._color_at_luminance(seed, random.uniform(122.0, 144.0))
             for seed in warm_seeds
         ]
         cool_palette = [
-            self._color_at_luminance(seed, random.uniform(114.0, 138.0))
-            for seed in cool_seeds
+            self._color_at_luminance(seed, random.uniform(120.0, 142.0))
+            for seed in accent_cool_seeds
         ]
         mixed_palette = warm_palette + cool_palette
 
-        bg = self._build_equalized_background(lum_center=lum_center, warm_palette=warm_palette)
+        bg = self._build_equalized_background(lum_center=lum_center - 4.0, warm_palette=warm_palette)
 
         font = self._load_font(size=42)
         n = max(len(token), 1)
 
-        # Render each character tightly cropped to measure true proportional glyph width
         glyphs: list[tuple[Image.Image, int, int]] = []
-        overlaps: list[float] = []
+        gaps: list[float] = []
         for idx, ch in enumerate(token):
             char_canvas = Image.new("RGBA", (68, 70), (0, 0, 0, 0))
             char_draw = ImageDraw.Draw(char_canvas)
             primary_col = (*random.choice(warm_palette), 255)
             char_draw.text((14, 10), ch, font=font, fill=primary_col)
 
-            # Mix cool cyan/purple stripe bands directly inside character pixels (~32% of glyph)
+            # Mix distinct violet/emerald stripe bands inside character (~25% of glyph)
             c_np = np.array(char_canvas)
             gy, gx = np.indices((70, 68))
             cool_col = np.array(random.choice(cool_palette), dtype=np.uint8)
-            cool_band = ((gx - gy + random.randint(0, 7)) % 9) < 3
+            cool_band = ((gx - gy + random.randint(0, 9)) % 11) < 3
             fg_mask = c_np[..., 3] > 20
             c_np[fg_mask & cool_band, :3] = cool_col
             char_tinted = Image.fromarray(c_np, mode="RGBA")
 
-            angle = random.uniform(-9.0, 9.0)
+            angle = random.uniform(-8.0, 8.0)
             rotated = char_tinted.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
             bbox = rotated.getbbox()
-            if bbox:
-                cropped = rotated.crop(bbox)
-            else:
-                cropped = rotated
+            cropped = rotated.crop(bbox) if bbox else rotated
             gw, gh = cropped.size
             glyphs.append((cropped, gw, gh))
             if idx < n - 1:
-                # Edge-touching kerning: -0.5px to +1.5px grazing between adjacent glyphs
-                overlaps.append(random.uniform(-0.5, 1.5))
+                # 1.5px to 3.5px pre-warp spacing -> lands cleanly at ~0..2px grazing after wave warp
+                gaps.append(random.uniform(1.5, 3.5))
 
-        total_span = sum(gw for _, gw, _ in glyphs) + sum(overlaps)
+        total_span = sum(gw for _, gw, _ in glyphs) + sum(gaps)
         cursor_x = max(8.0, (self.W - total_span) / 2.0)
 
         text_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
         for idx, (glyph_img, gw, gh) in enumerate(glyphs):
             px = int(round(cursor_x))
-            py = int(round((self.H - gh) / 2.0 + random.uniform(-4.5, 4.5)))
+            py = int(round((self.H - gh) / 2.0 + random.uniform(-4.0, 4.0)))
             px = max(2, min(self.W - gw - 2, px))
             py = max(2, min(self.H - gh - 2, py))
             text_layer.alpha_composite(glyph_img, (px, py))
-            if idx < len(overlaps):
-                cursor_x += gw + overlaps[idx]
+            if idx < len(gaps):
+                cursor_x += gw + gaps[idx]
 
-        # Mild wave warp so letters stay crisp for humans while breaking bounding boxes
+        # Gentle wave warp so letters never collide while breaking rigid templates
         arr = np.array(text_layer)
         map_y, map_x = np.indices((self.H, self.W), dtype=np.float32)
-        amp_y = random.uniform(1.0, 1.8)
-        amp_x = random.uniform(0.9, 1.5)
+        amp_y = random.uniform(0.9, 1.5)
+        amp_x = random.uniform(0.5, 0.9)
         phase1 = random.uniform(0, 6.28)
         phase2 = random.uniform(0, 6.28)
-        src_x = map_x + amp_x * np.sin(map_y / 13.0 + phase1)
-        src_y = map_y + amp_y * np.sin(map_x / 23.0 + phase2)
+        src_x = map_x + amp_x * np.sin(map_y / 14.0 + phase1)
+        src_y = map_y + amp_y * np.sin(map_x / 24.0 + phase2)
         warped_arr = cv2.remap(
             arr,
             src_x,
@@ -290,7 +282,7 @@ class CaptchaTools:
         warped_layer = Image.fromarray(warped_arr, mode="RGBA")
 
         curve_draw = ImageDraw.Draw(warped_layer)
-        self._draw_distractor_curves(curve_draw, mixed_palette, count=3)
+        self._draw_distractor_curves(curve_draw, mixed_palette, count=2)
 
         return bg, warped_layer, mixed_palette
 
