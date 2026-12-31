@@ -124,73 +124,71 @@ class CaptchaTools:
         self,
         draw: ImageDraw.ImageDraw,
         palette: list[tuple[int, int, int]],
-        count: int = 4,
+        count: int = 3,
     ) -> None:
-        """Draw 3-4 distractor curves matching character stroke thickness and luminance."""
+        """Draw 3 thin distractor curves matching character luminance without hiding letter gaps."""
         for _ in range(count):
-            col = (*random.choice(palette), 235)
-            width = random.choice([2, 3])
+            col = (*random.choice(palette), 175)
+            width = random.choice([1, 2])
             pts: list[tuple[float, float]] = []
             y = random.uniform(10, self.H - 10)
             steps = random.randint(4, 6)
             for s in range(steps + 1):
                 px = -8 + (self.W + 16) * (s / steps) + random.uniform(-6, 6)
-                py = np.clip(y + random.uniform(-18, 18), 6, self.H - 6)
+                py = np.clip(y + random.uniform(-16, 16), 6, self.H - 6)
                 y = float(py)
                 pts.append((px, py))
             draw.line(pts, fill=col, width=width, joint="curve")
 
     def render_layers(self, token: str) -> tuple[Image.Image, Image.Image, list[tuple[int, int, int]]]:
         """
-        Render (background_rgb, warped_text_rgba, fg_palette) with negative kerning,
-        -12..+12 deg character rotation, wave warp, and equalized luminance.
+        Render (background_rgb, warped_text_rgba, fg_palette) with slight overlap,
+        -9..+9 deg rotation, gentle wave warp, and equalized luminance for clear human reading.
         """
-        lum_center = random.uniform(118.0, 130.0)
+        lum_center = random.uniform(120.0, 128.0)
         bg = self._build_equalized_background(lum_center=lum_center)
 
-        # Warm/vivid foreground hues calibrated to the exact same luminance band as bg
+        # High-chroma warm hues calibrated to the same luminance band as bg (clear color contrast, zero grayscale contrast)
         hue_seeds = [
-            (225, 82, 56),   # coral-orange
-            (218, 128, 36),  # amber-gold
-            (215, 62, 132),  # magenta-rose
-            (182, 146, 38),  # warm ochre
-            (220, 74, 92),   # crimson-coral
+            (255, 72, 48),   # vivid coral-red
+            (255, 118, 28),  # bright tangerine
+            (248, 52, 138),  # vivid magenta-pink
+            (255, 86, 92),   # bright salmon-rose
         ]
         fg_palette = [
-            self._color_at_luminance(seed, random.uniform(108.0, 140.0))
+            self._color_at_luminance(seed, random.uniform(114.0, 138.0))
             for seed in hue_seeds
         ]
 
         text_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
-        font = self._load_font(size=40)
+        font = self._load_font(size=42)
         n = max(len(token), 1)
-        # Negative kerning: tighten character spacing so letters touch/slightly overlap
-        step = (self.W - 44) / max(n, 1) * 0.80
-        total_span = step * (n - 1) + 40
+        # Slight negative kerning so letters lightly touch without merging into blobs
+        step = (self.W - 36) / max(n, 1) * 0.88
+        total_span = step * (n - 1) + 38
         start_x = max(12.0, (self.W - total_span) / 2.0)
 
         for idx, ch in enumerate(token):
             char_canvas = Image.new("RGBA", (62, 66), (0, 0, 0, 0))
             char_draw = ImageDraw.Draw(char_canvas)
             col = (*random.choice(fg_palette), 255)
-            # Bold stroke feel via subtle 1px stroke + fill in same luminance palette
-            char_draw.text((13, 9), ch, font=font, fill=col, stroke_width=1, stroke_fill=col)
-            angle = random.uniform(-12.0, 12.0)
+            char_draw.text((13, 8), ch, font=font, fill=col)
+            angle = random.uniform(-9.0, 9.0)
             rotated = char_canvas.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
 
-            x = int(start_x + idx * step + random.uniform(-2.0, 2.0))
-            y = int((self.H - 66) / 2 + random.uniform(-5.0, 5.0))
+            x = int(start_x + idx * step + random.uniform(-1.5, 1.5))
+            y = int((self.H - 66) / 2 + random.uniform(-4.0, 4.0))
             text_layer.alpha_composite(rotated, (max(0, min(self.W - 62, x)), y))
 
-        # Apply mild sinusoidal wave warp across the character layer to break bounding boxes
+        # Mild wave warp so letters stay crisp for humans while breaking rigid templates
         arr = np.array(text_layer)
         map_y, map_x = np.indices((self.H, self.W), dtype=np.float32)
-        amp_y = random.uniform(1.8, 3.2)
-        amp_x = random.uniform(1.4, 2.6)
+        amp_y = random.uniform(1.0, 1.7)
+        amp_x = random.uniform(0.8, 1.4)
         phase1 = random.uniform(0, 6.28)
         phase2 = random.uniform(0, 6.28)
-        src_x = map_x + amp_x * np.sin(map_y / 12.0 + phase1)
-        src_y = map_y + amp_y * np.sin(map_x / 22.0 + phase2)
+        src_x = map_x + amp_x * np.sin(map_y / 14.0 + phase1)
+        src_y = map_y + amp_y * np.sin(map_x / 24.0 + phase2)
         warped_arr = cv2.remap(
             arr,
             src_x,
@@ -202,7 +200,7 @@ class CaptchaTools:
         warped_layer = Image.fromarray(warped_arr, mode="RGBA")
 
         curve_draw = ImageDraw.Draw(warped_layer)
-        self._draw_distractor_curves(curve_draw, fg_palette, count=random.randint(3, 4))
+        self._draw_distractor_curves(curve_draw, fg_palette, count=3)
 
         return bg, warped_layer, fg_palette
 
@@ -222,22 +220,21 @@ class CaptchaTools:
         num_frames: int = 3,
     ) -> list[Image.Image]:
         """
-        Split character strokes across `num_frames` fast frames so single-frame VLM
-        screenshots see incomplete stroke fragments while human vision fuses the full text.
-        Preserves the exact MI-FGSM perturbation delta on every frame.
+        Subtly modulate stroke opacity across `num_frames` fast frames (~65ms) so
+        human eyes see crisp, continuous letters while single-frame captures see
+        uneven fragments plus MI-FGSM perturbations.
         """
         fg_np = np.array(fg_layer)
         bg_np = np.array(bg.convert("RGB"), dtype=np.float32)
         delta = np.array(adv_img, dtype=np.float32) - np.array(base_img, dtype=np.float32)
 
         yy, xx = np.indices((self.H, self.W))
-        # Interleaved diagonal stripe bands: each frame shows ~55% of strokes, all 3 cover 100%
-        band_coord = (xx + yy) // 3
+        band_coord = (xx + yy) // 2
         frames: list[Image.Image] = []
         for k in range(num_frames):
-            mask = ((band_coord % num_frames) != k).astype(np.float32)
-            # Soften edges slightly so persistence of vision feels smooth
-            mask = cv2.GaussianBlur(mask, (3, 3), 0.6)
+            # Keep 82% baseline opacity + thin 100% phase band so letters never look broken to humans
+            mask = np.where((band_coord % num_frames) == k, 0.55, 1.0).astype(np.float32)
+            mask = cv2.GaussianBlur(mask, (3, 3), 0.5)
             alpha = (fg_np[..., 3].astype(np.float32) / 255.0) * mask
             comp = bg_np * (1.0 - alpha[..., None]) + fg_np[..., :3].astype(np.float32) * alpha[..., None]
             comp = np.clip(comp + delta, 0.0, 255.0).round().astype(np.uint8)
@@ -257,9 +254,9 @@ class CaptchaTools:
                 format="WEBP",
                 save_all=True,
                 append_images=frames[1:],
-                duration=95,
+                duration=65,
                 loop=0,
-                quality=88,
+                quality=90,
             )
             b64 = __import__("base64").b64encode(buf.getvalue()).decode("ascii")
             return f"data:image/webp;base64,{b64}"
