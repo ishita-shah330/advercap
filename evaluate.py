@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from typing import Any
+from typing import Any, Callable
 
 import matplotlib
 matplotlib.use("Agg")
@@ -18,14 +18,16 @@ from database import Database
 
 
 def run_benchmark(
-    samples_per_eps: int = 5,
+    samples_per_eps: int = config.BENCHMARK_SAMPLES,
     epsilons: list[float] | None = None,
     db: Database | None = None,
     engine=None,
+    vlm_evaluator: Callable[[Any], str] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """
-    Evaluate Tesseract OCR bot resistance across epsilon values (including 0.0 baseline)
-    and persist results to SQLite `experiments`.
+    Evaluate Tesseract OCR (and optional VLM) resistance across epsilon values
+    using MI-FGSM + EoT and persist results to `experiments`.
     """
     from engine import AdverCapEngine
 
@@ -34,17 +36,22 @@ def run_benchmark(
     eng = engine or AdverCapEngine(pretrained=True)
     tools: CaptchaTools = eng.tools
 
-    eps_list = epsilons if epsilons is not None else [0.0, *tools.EPS_SCHEDULE]
+    eps_list = epsilons if epsilons is not None else list(config.BENCHMARK_EPSILONS)
     records: list[dict[str, Any]] = []
+    total = len(eps_list) * samples_per_eps
+    completed = 0
 
     for eps in eps_list:
         for _ in range(samples_per_eps):
             token = tools.new_token()
             base_img = tools.render(token)
-            adv_img = eng.fgsm(base_img, eps)
+            adv_img = eng.mi_fgsm(base_img, eps)
             ocr_out = tools.ocr(adv_img)
             bot_blinded = int(ocr_out != token)
-            # In automated OCR benchmark, human readability proxy is preserved when PSNR >= 16 dB
+
+            vlm_out = tools.ocr_vlm(adv_img, evaluator=vlm_evaluator)
+            vlm_blinded = int(vlm_out != token) if vlm_out is not None else None
+
             psnr_val = tools.psnr(base_img, adv_img)
             human_ok = 1 if psnr_val >= 14.0 else 0
 
@@ -62,10 +69,15 @@ def run_benchmark(
                     "epsilon": float(eps),
                     "ocr_output": ocr_out,
                     "bot_blinded": bot_blinded,
+                    "vlm_output": vlm_out,
+                    "vlm_blinded": vlm_blinded,
                     "human_ok": human_ok,
                     "psnr": round(psnr_val, 2),
                 }
             )
+            completed += 1
+            if progress_cb is not None:
+                progress_cb(completed, total)
 
     return {
         "total_trials": len(records),
@@ -110,7 +122,7 @@ def generate_charts(df: pd.DataFrame, out_dir: str = config.CHARTS_DIR) -> list[
         color="#16a34a",
         label="Human Access Validation Rate (%)",
     )
-    ax.set_title("AdverCAP: Security vs. Human Usability Across FGSM Epsilon", fontsize=12, fontweight="bold")
+    ax.set_title("AdverCAP: Security vs. Human Usability Across MI-FGSM + EoT Epsilon", fontsize=11.5, fontweight="bold")
     ax.set_xlabel("Perturbation Strength (Epsilon)")
     ax.set_ylabel("Rate (%)")
     ax.set_ylim(-5, 108)
@@ -131,7 +143,7 @@ def generate_charts(df: pd.DataFrame, out_dir: str = config.CHARTS_DIR) -> list[
         legend=False,
         ax=ax2,
     )
-    ax2.set_title("Tesseract OCR Bot Failure Rate by Epsilon Level", fontsize=12, fontweight="bold")
+    ax2.set_title("Tesseract OCR Bot Failure Rate by Epsilon Level (MI-FGSM + EoT)", fontsize=11.5, fontweight="bold")
     ax2.set_xlabel("Perturbation Strength (Epsilon)")
     ax2.set_ylabel("Bot Failure Rate (%)")
     ax2.set_ylim(0, 108)
@@ -154,8 +166,13 @@ def generate_charts(df: pd.DataFrame, out_dir: str = config.CHARTS_DIR) -> list[
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run AdverCAP FGSM vs Tesseract OCR benchmark.")
-    parser.add_argument("--samples", type=int, default=5, help="Samples per epsilon value (default: 5)")
+    parser = argparse.ArgumentParser(description="Run AdverCAP MI-FGSM + EoT vs Tesseract OCR benchmark.")
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=config.BENCHMARK_SAMPLES,
+        help=f"Samples per epsilon value (default: {config.BENCHMARK_SAMPLES})",
+    )
     args = parser.parse_args()
 
     db = Database()

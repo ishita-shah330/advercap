@@ -14,8 +14,10 @@
     <form method="POST" action="{{ url_for('analytics') }}" style="display:flex; gap:0.65rem; align-items:center;">
       <input type="hidden" name="action" value="run_benchmark" />
       <label for="samples" style="margin:0; white-space:nowrap;">Samples/ε:</label>
-      <input type="number" id="samples" name="samples" value="3" min="1" max="10" style="width:74px; margin:0;" />
-      <button type="submit">Run OCR Benchmark</button>
+      <input type="number" id="samples" name="samples" value="{{ default_samples or 50 }}" min="1" max="100" style="width:74px; margin:0;" />
+      <button type="submit" {% if bench_state and bench_state.running %}disabled{% endif %}>
+        {{ "Benchmark Running..." if bench_state and bench_state.running else "Run OCR Benchmark" }}
+      </button>
     </form>
     {% if stats.total > 0 %}
     <a class="btn btn-secondary" href="{{ url_for('export_experiments_csv') }}">⬇ Experiments CSV</a>
@@ -25,8 +27,12 @@
   </div>
 </div>
 
-{% if benchmark_msg %}
-<div class="alert alert-success">{{ benchmark_msg }}</div>
+{% if bench_state and bench_state.running %}
+<div class="alert alert-warning" id="bench-progress">
+  <strong>Benchmark in progress:</strong> <span id="bench-progress-text">{{ bench_state.completed }} / {{ bench_state.total }} trials completed...</span>
+</div>
+{% elif benchmark_msg %}
+<div class="alert {{ 'alert-danger' if bench_state and bench_state.error else 'alert-success' }}">{{ benchmark_msg }}</div>
 {% endif %}
 {% if not tesseract_ok %}
 <div class="alert alert-warning">
@@ -177,4 +183,30 @@
   <p class="muted">No customer signup emails logged yet.</p>
   {% endif %}
 </section>
+{% endblock %}
+
+{% block scripts %}
+{% if bench_state and bench_state.running %}
+<script>
+(function pollBenchmark() {
+  setTimeout(async () => {
+    try {
+      const res = await fetch("{{ url_for('benchmark_status') }}");
+      if (res.ok) {
+        const st = await res.json();
+        const el = document.getElementById("bench-progress-text");
+        if (el) {
+          el.textContent = `${st.completed} / ${st.total} trials completed...`;
+        }
+        if (!st.running) {
+          window.location.href = "{{ url_for('analytics') }}";
+          return;
+        }
+      }
+    } catch (_) {}
+    pollBenchmark();
+  }, 2500);
+})();
+</script>
+{% endif %}
 {% endblock %}

@@ -66,11 +66,38 @@ def test_database_schema_and_pop(tmp_path):
 
 
 def test_fgsm_perturbation_changes_pixels(webapp):
+    import numpy as np
+
     tools = webapp.tools
     base = tools.render("K7M4P")
-    adv = webapp.engine.fgsm(base, 0.12)
+    eps = config.DEFAULT_EPSILON
+    adv = webapp.engine.mi_fgsm(base, eps, steps=10, decay=1.0, eot_samples=2)
     assert adv.size == (tools.W, tools.H)
     assert tools.psnr(base, adv) < 99.0
+
+    # Verify MI-FGSM L-inf bound avoids full 0/255 saturation clipping
+    diff = np.abs(np.asarray(adv, dtype=np.float32) - np.asarray(base, dtype=np.float32)) / 255.0
+    assert float(diff.max()) <= eps + (1.5 / 255.0)
+
+
+def test_animated_webp_stroke_split_and_luminance(webapp):
+    import numpy as np
+
+    tools = webapp.tools
+    bg, fg_layer, _ = tools.render_layers("M6UQ4")
+    # Background luminance stays in mid-tone equalized band rather than bright 245 white
+    bg_arr = np.asarray(bg, dtype=np.float32)
+    lum = 0.299 * bg_arr[..., 0] + 0.587 * bg_arr[..., 1] + 0.114 * bg_arr[..., 2]
+    assert 95.0 <= float(lum.mean()) <= 155.0
+
+    comp = bg.convert("RGBA")
+    comp.alpha_composite(fg_layer)
+    base_img = comp.convert("RGB")
+    adv_img = webapp.engine.mi_fgsm(base_img, config.DEFAULT_EPSILON, steps=4, eot_samples=1)
+    frames = tools.build_animated_frames(bg, fg_layer, base_img, adv_img, num_frames=3)
+    assert len(frames) == 3
+    data_url = tools.encode_image_data_url(adv_img, frames=frames)
+    assert data_url.startswith("data:image/webp;base64,")
 
 
 def test_api_generate_and_verify_flow(webapp, monkeypatch):
@@ -84,13 +111,16 @@ def test_api_generate_and_verify_flow(webapp, monkeypatch):
     assert h.status_code == 200
     assert h.get_json()["status"] == "ok"
 
-    # 2. Generate CAPTCHA
+    # 2. Generate CAPTCHA (never exposes answer token or seed; 60s TTL)
     gen_res = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY})
     assert gen_res.status_code == 200
+    assert "no-store" in gen_res.headers.get("Cache-Control", "")
     gen_json = gen_res.get_json()
     assert gen_json["ok"] is True
-    assert gen_json["image"].startswith("data:image/png;base64,")
+    assert gen_json["expires_in"] == 60
+    assert gen_json["image"].startswith(("data:image/webp;base64,", "data:image/png;base64,"))
     assert gen_json["bot_blinded"] is True
+    assert "W9X4K" not in gen_res.get_data(as_text=True)
     challenge_id = gen_json["challenge_id"]
 
     # 3. Verify with wrong secret key is rejected without consuming challenge
@@ -365,6 +395,44 @@ def test_postgres_url_detection_and_placeholder_translation(tmp_path, monkeypatc
     snap = local_db.get_live_snapshot()
     assert snap["engine"] == "SQLite 3"
     assert len(snap["tables"]) == 5
+
+
+def test_benchmark_defaults_and_ttl_expiry(webapp, monkeypatch):
+    assert config.TTL == 60
+    assert config.DEFAULT_EPSILON == 0.045
+    assert config.BENCHMARK_SAMPLES == 50
+    assert config.BENCHMARK_EPSILONS == [0.0, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07]
+
+    monkeypatch.setattr(webapp.tools, "ocr", lambda _img: "FOOLED")
+    monkeypatch.setattr(webapp.tools, "new_token", lambda n=5: "K9P2M")
+
+    # Save an already-expired challenge and ensure verify rejects and deletes it after 1 attempt
+    webapp.db.save_challenge(
+        challenge_id="expired_ch",
+        token="K9P2M",
+        site_key=config.DEMO_SITE_KEY,
+        epsilon=0.045,
+        ocr_output="FOOLED",
+        blinded=1,
+        expires=time.time() - 1.0,
+    )
+    client = webapp.app.test_client()
+    exp_resp = client.post(
+        "/api/verify",
+        json={"secret_key": config.DEMO_SECRET_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
+    )
+    assert exp_resp.status_code == 200
+    exp_json = exp_resp.get_json()
+    assert exp_json["success"] is False
+    assert exp_json["expired"] is True
+    # Second attempt is immediately invalidated
+    assert (
+        client.post(
+            "/api/verify",
+            json={"secret_key": config.DEMO_SECRET_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
+        ).status_code
+        == 404
+    )
 
 
 def test_https_webhook_email_delivery(webapp, monkeypatch):

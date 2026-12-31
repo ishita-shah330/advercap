@@ -1,8 +1,6 @@
 /**
  * AdverCAP Embeddable Widget (matches UML Class Diagram: Widget.load / Widget.refresh)
- * Usage on any website:
- *   <div class="advercap-widget" data-site-key="YOUR_SITE_KEY"></div>
- *   <script src="http://localhost:5000/static/widget.js" defer></script>
+ * Includes Render cold-start loading state and automatic retry with backoff.
  */
 (function (global) {
   "use strict";
@@ -20,6 +18,10 @@
       }
     }
     return window.location.origin;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   class AdverCapWidget {
@@ -91,6 +93,21 @@
       this.container.appendChild(this.statusEl);
     }
 
+    async _fetchChallengeWithTimeout(timeoutMs) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(`${this.apiBase}/api/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ site_key: this.siteKey }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async load() {
       if (!this.siteKey) {
         this._setError("Missing data-site-key on widget.");
@@ -98,31 +115,57 @@
       }
 
       this.refreshBtn.disabled = true;
-      this.metaEl.textContent = "Generating FGSM...";
+      this.metaEl.textContent = "Generating MI-FGSM...";
       this.statusEl.textContent = "";
       this.statusEl.className = "advercap-status";
 
-      try {
-        const res = await fetch(`${this.apiBase}/api/generate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ site_key: this.siteKey }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          this._setError(data.detail || data.error || "Failed to load CAPTCHA.");
-          return;
+      const coldStartHintTimer = setTimeout(() => {
+        if (this.refreshBtn.disabled) {
+          this.metaEl.textContent = "Waking server...";
+          this.statusEl.textContent = "Server is waking up from idle (cold start) — retrying automatically...";
         }
+      }, 2500);
 
-        this.challengeId = data.challenge_id;
-        this.hiddenIdEl.value = data.challenge_id;
-        this.imgEl.src = data.image;
-        this.answerEl.value = "";
-        const botState = data.bot_blinded ? "OCR Fooled" : "Max Eps";
-        this.metaEl.textContent = `ε=${data.epsilon} · ${botState}`;
-      } catch (err) {
-        this._setError("Network error reaching AdverCAP server.");
+      const maxAttempts = 3;
+      try {
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            const res = await this._fetchChallengeWithTimeout(25000);
+            const data = await res.json().catch(() => ({}));
+
+            if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts) {
+              this.metaEl.textContent = `Waking (${attempt}/${maxAttempts})...`;
+              await sleep(2000 * attempt);
+              continue;
+            }
+
+            if (!res.ok || !data.ok) {
+              this._setError(data.detail || data.error || "Failed to load CAPTCHA.");
+              return;
+            }
+
+            this.challengeId = data.challenge_id;
+            this.hiddenIdEl.value = data.challenge_id;
+            this.imgEl.src = data.image;
+            this.answerEl.value = "";
+            this.statusEl.textContent = `Expires in ${data.expires_in || 60}s (single-use)`;
+            this.statusEl.className = "advercap-status muted";
+            const botState = data.bot_blinded ? "OCR Fooled" : "Protected";
+            this.metaEl.textContent = `ε=${data.epsilon} · ${botState}`;
+            return;
+          } catch (err) {
+            if (attempt < maxAttempts) {
+              this.metaEl.textContent = `Retrying (${attempt}/${maxAttempts})...`;
+              this.statusEl.textContent = "Waking AdverCAP server, please wait...";
+              await sleep(2000 * attempt);
+              continue;
+            }
+            this._setError("Server unreachable or still waking up. Click ↻ Refresh to try again.");
+            return;
+          }
+        }
       } finally {
+        clearTimeout(coldStartHintTimer);
         this.refreshBtn.disabled = false;
       }
     }

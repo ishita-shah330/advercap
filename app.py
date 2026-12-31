@@ -9,6 +9,7 @@ from functools import wraps
 import io
 import os
 import secrets
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -132,11 +133,16 @@ class ApiService:
             expires=expires,
         )
 
+        image_data_url = self.engine.tools.encode_image_data_url(
+            gen["image"],
+            frames=gen.get("frames"),
+        )
+
         return jsonify(
             {
                 "ok": True,
                 "challenge_id": challenge_id,
-                "image": self._encode_png_data_url(gen["image"]),
+                "image": image_data_url,
                 "expires_in": self.TTL,
                 "epsilon": gen["epsilon"],
                 "bot_blinded": bool(gen["blinded"]),
@@ -221,6 +227,14 @@ class WebApp:
         self.tools = CaptchaTools()
         self.engine = AdverCapEngine(pretrained=pretrained, tools=self.tools)
         self.api = ApiService(db=self.db, engine=self.engine)
+        self._bench_lock = threading.Lock()
+        self._bench_state: dict[str, Any] = {
+            "running": False,
+            "completed": 0,
+            "total": 0,
+            "message": "",
+            "error": "",
+        }
 
         self._register_routes()
 
@@ -249,11 +263,16 @@ class WebApp:
 
         @app.after_request
         def add_cors_headers(response):
-            if request.path.startswith("/api/") or request.path == "/static/widget.js":
+            if request.path.startswith("/api/"):
                 origin = request.headers.get("Origin")
                 response.headers["Access-Control-Allow-Origin"] = origin or "*"
                 response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+                response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            elif request.path == "/static/widget.js":
+                origin = request.headers.get("Origin")
+                response.headers["Access-Control-Allow-Origin"] = origin or "*"
+                response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
             return response
 
         @app.route("/api/generate", methods=["GET", "POST", "OPTIONS"])
@@ -299,6 +318,12 @@ class WebApp:
         @require_roles("admin")
         def analytics():
             return self.analytics()
+
+        @app.route("/analytics/benchmark-status", methods=["GET"])
+        @require_roles("admin")
+        def benchmark_status():
+            with self._bench_lock:
+                return jsonify(dict(self._bench_state))
 
         @app.route("/analytics/export/experiments.csv", methods=["GET"])
         @require_roles("admin")
@@ -487,24 +512,77 @@ class WebApp:
             writer.writerow({k: row.get(k, "") for k in fieldnames})
         return buf.getvalue().encode("utf-8")
 
+    def _start_benchmark_job(self, samples: int) -> bool:
+        """Launch MI-FGSM + EoT benchmark in a background thread so HTTP never times out."""
+        with self._bench_lock:
+            if self._bench_state["running"]:
+                return False
+            total = samples * len(config.BENCHMARK_EPSILONS)
+            self._bench_state.update(
+                {
+                    "running": True,
+                    "completed": 0,
+                    "total": total,
+                    "message": f"Running {total} MI-FGSM + EoT trials ({samples}/ε)...",
+                    "error": "",
+                }
+            )
+
+        def _worker() -> None:
+            def _progress(done: int, tot: int) -> None:
+                with self._bench_lock:
+                    self._bench_state["completed"] = done
+                    self._bench_state["total"] = tot
+
+            try:
+                summary = run_benchmark(
+                    samples_per_eps=samples,
+                    epsilons=list(config.BENCHMARK_EPSILONS),
+                    db=self.db,
+                    engine=self.engine,
+                    progress_cb=_progress,
+                )
+                with self._bench_lock:
+                    self._bench_state.update(
+                        {
+                            "running": False,
+                            "completed": summary["total_trials"],
+                            "total": summary["total_trials"],
+                            "message": (
+                                f"Completed {summary['total_trials']} OCR benchmark trials across "
+                                f"{len(summary['epsilons'])} epsilon values."
+                            ),
+                            "error": "",
+                        }
+                    )
+            except Exception as exc:
+                with self._bench_lock:
+                    self._bench_state.update(
+                        {
+                            "running": False,
+                            "error": str(exc),
+                            "message": f"Benchmark error: {exc}",
+                        }
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
     def analytics(self):
         """Analytics dashboard showing bot failure rate, human validation rate, and plots."""
         benchmark_msg = None
         if request.method == "POST" and request.form.get("action") == "run_benchmark":
-            samples = int(request.form.get("samples") or 3)
-            samples = max(1, min(samples, 10))
-            try:
-                summary = run_benchmark(
-                    samples_per_eps=samples,
-                    db=self.db,
-                    engine=self.engine,
-                )
+            samples = int(request.form.get("samples") or config.BENCHMARK_SAMPLES)
+            samples = max(1, min(samples, 100))
+            if not self.tools.tesseract_available:
+                benchmark_msg = "Benchmark error: Tesseract OCR executable not found."
+            elif self._start_benchmark_job(samples):
                 benchmark_msg = (
-                    f"Completed {summary['total_trials']} OCR benchmark trials across "
-                    f"{len(summary['epsilons'])} epsilon values."
+                    f"Started {samples * len(config.BENCHMARK_EPSILONS)} MI-FGSM + EoT trials "
+                    f"({samples} per epsilon) in background..."
                 )
-            except RuntimeError as exc:
-                benchmark_msg = f"Benchmark error: {exc}"
+            else:
+                benchmark_msg = "A benchmark run is already in progress."
 
         rows = self.db.fetch_experiments(limit=2000)
         stats = {
@@ -524,13 +602,18 @@ class WebApp:
             stats["by_epsilon"] = grouped.to_dict(orient="records")
             chart_files = generate_charts(df, out_dir=config.CHARTS_DIR)
 
+        with self._bench_lock:
+            bench_state = dict(self._bench_state)
+
         return render_template(
             "analytics.html",
             stats=stats,
             recent_rows=rows[:20],
             email_logs=self.db.fetch_email_logs(limit=15),
             chart_files=chart_files,
-            benchmark_msg=benchmark_msg,
+            benchmark_msg=benchmark_msg or bench_state.get("message"),
+            bench_state=bench_state,
+            default_samples=config.BENCHMARK_SAMPLES,
             tesseract_ok=self.tools.tesseract_available,
         )
 

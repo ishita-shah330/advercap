@@ -30,16 +30,23 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 CHARTS_DIR = os.path.join(BASE_DIR, "static", "charts")
 
 # ApiService constants (matches Class Diagram)
-TTL = 120       # Challenge expiry in seconds
+TTL = 60        # Challenge expiry in seconds (strict 60s single-use TTL)
 RATE = 30       # Max requests per window
 WINDOW = 60     # Rate-limit window in seconds
 
-# CaptchaTools constants (matches Class Diagram)
+# CaptchaTools & MI-FGSM constants
 CAPTCHA_W = 240
 CAPTCHA_H = 80
 TOKEN_LEN = 5
 CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-EPS_SCHEDULE = [0.04, 0.08, 0.12, 0.16, 0.20, 0.25]
+DEFAULT_EPSILON = 0.045
+MI_FGSM_STEPS = 10
+MI_FGSM_DECAY = 1.0
+EOT_SAMPLES = 2
+EPS_SCHEDULE = [0.045, 0.055, 0.065]
+BENCHMARK_EPSILONS = [0.0, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07]
+BENCHMARK_SAMPLES = 50
+ANIMATED_CAPTCHA = os.environ.get("ADVERCAP_ANIMATED", "true").lower() in ("1", "true", "yes")
 OCR_CFG = "--psm 7 -c tessedit_char_whitelist=ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 # Default seeded demo site so /gate works immediately out of the box
