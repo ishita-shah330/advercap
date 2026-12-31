@@ -93,10 +93,15 @@ class CaptchaTools:
             int(np.clip(round(sb), 10, 245)),
         )
 
-    def _build_equalized_background(self, lum_center: float = 124.0) -> Image.Image:
+    def _build_equalized_background(
+        self,
+        lum_center: float = 124.0,
+        warm_palette: list[tuple[int, int, int]] | None = None,
+    ) -> Image.Image:
         """
         Build a mid-tone textured background whose pixel luminance sits in the same
-        ~100-148 band as the foreground characters so Otsu thresholding fails.
+        ~104-144 band as the text, plus soft warm orange/pink blotches so simple
+        Red > Blue or HSV color filters cannot isolate foreground letters.
         """
         rng = np.random.default_rng()
         yy, xx = np.mgrid[0 : self.H, 0 : self.W].astype(np.float32)
@@ -108,17 +113,38 @@ class CaptchaTools:
             + 0.7 * np.sin((xx + yy) / 23.0 + rng.uniform(0, 6.28))
         ) / 2.7
 
-        r = lum_center - 32.0 + 18.0 * wave + rng.normal(0, 6.5, (self.H, self.W))
+        r = lum_center - 30.0 + 18.0 * wave + rng.normal(0, 6.5, (self.H, self.W))
         g = lum_center + 4.0 + 12.0 * np.cos(xx / 29.0) + rng.normal(0, 6.5, (self.H, self.W))
-        b = lum_center + 38.0 - 16.0 * wave + rng.normal(0, 6.5, (self.H, self.W))
+        b = lum_center + 36.0 - 16.0 * wave + rng.normal(0, 6.5, (self.H, self.W))
 
         bg = np.stack([r, g, b], axis=-1)
-        # Re-center each pixel's luminance softly into [102, 146]
         lum = 0.299 * bg[..., 0] + 0.587 * bg[..., 1] + 0.114 * bg[..., 2]
         target = np.clip(lum_center + 14.0 * wave, 104.0, 144.0)
         bg = bg + (target - lum)[..., None]
-        bg = np.clip(bg, 20, 235).astype(np.uint8)
-        return Image.fromarray(bg, mode="RGB")
+        bg_img = Image.fromarray(np.clip(bg, 20, 235).astype(np.uint8), mode="RGB")
+
+        # Scatter warm orange/pink noise blotches across background to defeat Red > Blue filters
+        blotch_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        blotch_draw = ImageDraw.Draw(blotch_layer)
+        blotch_colors = warm_palette or [
+            self._color_at_luminance((255, 92, 56), lum_center),
+            self._color_at_luminance((248, 68, 138), lum_center),
+            self._color_at_luminance((255, 128, 42), lum_center),
+        ]
+        for _ in range(20):
+            cx = random.uniform(-10, self.W + 10)
+            cy = random.uniform(-6, self.H + 6)
+            rx = random.uniform(10, 22)
+            ry = random.uniform(8, 17)
+            col = (*random.choice(blotch_colors), random.randint(85, 130))
+            blotch_draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=col)
+
+        # Soften blotches so they break color thresholding without obscuring foreground edges
+        blotch_np = np.array(blotch_layer)
+        blotch_np = cv2.GaussianBlur(blotch_np, (13, 13), 3.6)
+        comp = bg_img.convert("RGBA")
+        comp.alpha_composite(Image.fromarray(blotch_np, mode="RGBA"))
+        return comp.convert("RGB")
 
     def _draw_distractor_curves(
         self,
@@ -126,69 +152,133 @@ class CaptchaTools:
         palette: list[tuple[int, int, int]],
         count: int = 3,
     ) -> None:
-        """Draw 3 thin distractor curves matching character luminance without hiding letter gaps."""
+        """
+        Draw 3 dashed/hatched distractor curves (~70% of font stroke width: 3-4px)
+        using mixed warm/cool hues matching character luminance.
+        """
         for _ in range(count):
-            col = (*random.choice(palette), 175)
-            width = random.choice([1, 2])
-            pts: list[tuple[float, float]] = []
-            y = random.uniform(10, self.H - 10)
-            steps = random.randint(4, 6)
-            for s in range(steps + 1):
-                px = -8 + (self.W + 16) * (s / steps) + random.uniform(-6, 6)
-                py = np.clip(y + random.uniform(-16, 16), 6, self.H - 6)
-                y = float(py)
-                pts.append((px, py))
-            draw.line(pts, fill=col, width=width, joint="curve")
+            col = (*random.choice(palette), random.randint(195, 230))
+            width = random.choice([3, 4])
+            # Build dense polyline points along a smooth wave
+            anchors_x = np.linspace(-6, self.W + 6, 7)
+            y = random.uniform(12, self.H - 12)
+            anchors_y = [y]
+            for _ in range(6):
+                y = float(np.clip(y + random.uniform(-18, 18), 8, self.H - 8))
+                anchors_y.append(y)
+
+            dense_x = np.linspace(-6, self.W + 6, 65)
+            dense_y = np.interp(dense_x, anchors_x, anchors_y)
+
+            # Render as dashed segments (60/40 duty cycle: ~9px dash, ~6px gap)
+            idx = 0
+            while idx < len(dense_x) - 1:
+                dash_end = min(len(dense_x) - 1, idx + random.randint(3, 5))
+                seg = [(float(dense_x[j]), float(dense_y[j])) for j in range(idx, dash_end + 1)]
+                if len(seg) >= 2:
+                    draw.line(seg, fill=col, width=width, joint="curve")
+                idx = dash_end + random.randint(2, 3)
+
+    def _apply_diagonal_hatch(self, fg_layer: Image.Image, phase: int = 0) -> Image.Image:
+        """
+        Slice foreground layer with a 60/40 diagonal hatch duty cycle:
+        3px stroke (60%) / 2px background gap (40%) per period of 5px.
+        """
+        fg_np = np.array(fg_layer)
+        yy, xx = np.indices((self.H, self.W))
+        hatch = (((xx + yy + phase * 2) % 5) < 3).astype(np.float32)
+        hatch = cv2.GaussianBlur(hatch, (3, 3), 0.35)
+        hatched = fg_np.copy()
+        hatched[..., 3] = np.clip(fg_np[..., 3].astype(np.float32) * hatch, 0, 255).astype(np.uint8)
+        return Image.fromarray(hatched, mode="RGBA")
 
     def render_layers(self, token: str) -> tuple[Image.Image, Image.Image, list[tuple[int, int, int]]]:
         """
-        Render (background_rgb, warped_text_rgba, fg_palette) with slight overlap,
-        -9..+9 deg rotation, gentle wave warp, and equalized luminance for clear human reading.
+        Render (background_rgb, warped_text_rgba, mixed_palette) with:
+        - Edge-touching proportional kerning (-1px to +1px overlap)
+        - Mixed warm + cool cyan/purple segments inside characters
+        - Mixed warm blotches in cool background (defeats Red > Blue / HSV filters)
+        - Dashed distractor curves at ~70% font stroke width (3-4px)
         """
         lum_center = random.uniform(120.0, 128.0)
-        bg = self._build_equalized_background(lum_center=lum_center)
 
-        # High-chroma warm hues calibrated to the same luminance band as bg (clear color contrast, zero grayscale contrast)
-        hue_seeds = [
-            (255, 72, 48),   # vivid coral-red
-            (255, 118, 28),  # bright tangerine
-            (248, 52, 138),  # vivid magenta-pink
-            (255, 86, 92),   # bright salmon-rose
+        warm_seeds = [
+            (255, 76, 52),   # vivid coral-red
+            (255, 124, 30),  # bright tangerine
+            (248, 56, 138),  # vivid magenta-pink
         ]
-        fg_palette = [
+        cool_seeds = [
+            (46, 178, 210),  # bright cyan-teal
+            (148, 92, 232),  # vivid violet-purple
+        ]
+        warm_palette = [
             self._color_at_luminance(seed, random.uniform(114.0, 138.0))
-            for seed in hue_seeds
+            for seed in warm_seeds
         ]
+        cool_palette = [
+            self._color_at_luminance(seed, random.uniform(114.0, 138.0))
+            for seed in cool_seeds
+        ]
+        mixed_palette = warm_palette + cool_palette
 
-        text_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        bg = self._build_equalized_background(lum_center=lum_center, warm_palette=warm_palette)
+
         font = self._load_font(size=42)
         n = max(len(token), 1)
-        # Slight negative kerning so letters lightly touch without merging into blobs
-        step = (self.W - 36) / max(n, 1) * 0.88
-        total_span = step * (n - 1) + 38
-        start_x = max(12.0, (self.W - total_span) / 2.0)
 
+        # Render each character tightly cropped to measure true proportional glyph width
+        glyphs: list[tuple[Image.Image, int, int]] = []
+        overlaps: list[float] = []
         for idx, ch in enumerate(token):
-            char_canvas = Image.new("RGBA", (62, 66), (0, 0, 0, 0))
+            char_canvas = Image.new("RGBA", (68, 70), (0, 0, 0, 0))
             char_draw = ImageDraw.Draw(char_canvas)
-            col = (*random.choice(fg_palette), 255)
-            char_draw.text((13, 8), ch, font=font, fill=col)
+            primary_col = (*random.choice(warm_palette), 255)
+            char_draw.text((14, 10), ch, font=font, fill=primary_col)
+
+            # Mix cool cyan/purple stripe bands directly inside character pixels (~32% of glyph)
+            c_np = np.array(char_canvas)
+            gy, gx = np.indices((70, 68))
+            cool_col = np.array(random.choice(cool_palette), dtype=np.uint8)
+            cool_band = ((gx - gy + random.randint(0, 7)) % 9) < 3
+            fg_mask = c_np[..., 3] > 20
+            c_np[fg_mask & cool_band, :3] = cool_col
+            char_tinted = Image.fromarray(c_np, mode="RGBA")
+
             angle = random.uniform(-9.0, 9.0)
-            rotated = char_canvas.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False)
+            rotated = char_tinted.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+            bbox = rotated.getbbox()
+            if bbox:
+                cropped = rotated.crop(bbox)
+            else:
+                cropped = rotated
+            gw, gh = cropped.size
+            glyphs.append((cropped, gw, gh))
+            if idx < n - 1:
+                # Edge-touching kerning: -0.5px to +1.5px grazing between adjacent glyphs
+                overlaps.append(random.uniform(-0.5, 1.5))
 
-            x = int(start_x + idx * step + random.uniform(-1.5, 1.5))
-            y = int((self.H - 66) / 2 + random.uniform(-4.0, 4.0))
-            text_layer.alpha_composite(rotated, (max(0, min(self.W - 62, x)), y))
+        total_span = sum(gw for _, gw, _ in glyphs) + sum(overlaps)
+        cursor_x = max(8.0, (self.W - total_span) / 2.0)
 
-        # Mild wave warp so letters stay crisp for humans while breaking rigid templates
+        text_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        for idx, (glyph_img, gw, gh) in enumerate(glyphs):
+            px = int(round(cursor_x))
+            py = int(round((self.H - gh) / 2.0 + random.uniform(-4.5, 4.5)))
+            px = max(2, min(self.W - gw - 2, px))
+            py = max(2, min(self.H - gh - 2, py))
+            text_layer.alpha_composite(glyph_img, (px, py))
+            if idx < len(overlaps):
+                cursor_x += gw + overlaps[idx]
+
+        # Mild wave warp so letters stay crisp for humans while breaking bounding boxes
         arr = np.array(text_layer)
         map_y, map_x = np.indices((self.H, self.W), dtype=np.float32)
-        amp_y = random.uniform(1.0, 1.7)
-        amp_x = random.uniform(0.8, 1.4)
+        amp_y = random.uniform(1.0, 1.8)
+        amp_x = random.uniform(0.9, 1.5)
         phase1 = random.uniform(0, 6.28)
         phase2 = random.uniform(0, 6.28)
-        src_x = map_x + amp_x * np.sin(map_y / 14.0 + phase1)
-        src_y = map_y + amp_y * np.sin(map_x / 24.0 + phase2)
+        src_x = map_x + amp_x * np.sin(map_y / 13.0 + phase1)
+        src_y = map_y + amp_y * np.sin(map_x / 23.0 + phase2)
         warped_arr = cv2.remap(
             arr,
             src_x,
@@ -200,15 +290,16 @@ class CaptchaTools:
         warped_layer = Image.fromarray(warped_arr, mode="RGBA")
 
         curve_draw = ImageDraw.Draw(warped_layer)
-        self._draw_distractor_curves(curve_draw, fg_palette, count=3)
+        self._draw_distractor_curves(curve_draw, mixed_palette, count=3)
 
-        return bg, warped_layer, fg_palette
+        return bg, warped_layer, mixed_palette
 
     def render(self, token: str) -> Image.Image:
-        """Render the full single-frame composite CAPTCHA image before adversarial attack."""
+        """Render a single-frame composite CAPTCHA with 60/40 diagonal hatching."""
         bg, fg_layer, _ = self.render_layers(token)
+        hatched_fg = self._apply_diagonal_hatch(fg_layer, phase=0)
         comp = bg.convert("RGBA")
-        comp.alpha_composite(fg_layer)
+        comp.alpha_composite(hatched_fg)
         return comp.convert("RGB")
 
     def build_animated_frames(
@@ -220,22 +311,18 @@ class CaptchaTools:
         num_frames: int = 3,
     ) -> list[Image.Image]:
         """
-        Subtly modulate stroke opacity across `num_frames` fast frames (~65ms) so
-        human eyes see crisp, continuous letters while single-frame captures see
-        uneven fragments plus MI-FGSM perturbations.
+        Render `num_frames` fast frames with 60/40 diagonal hatching (60% stroke,
+        40% background gap) whose phase shifts smoothly across frames, preserving
+        the exact MI-FGSM + EoT perturbation on every frame.
         """
-        fg_np = np.array(fg_layer)
         bg_np = np.array(bg.convert("RGB"), dtype=np.float32)
         delta = np.array(adv_img, dtype=np.float32) - np.array(base_img, dtype=np.float32)
 
-        yy, xx = np.indices((self.H, self.W))
-        band_coord = (xx + yy) // 2
         frames: list[Image.Image] = []
         for k in range(num_frames):
-            # Keep 82% baseline opacity + thin 100% phase band so letters never look broken to humans
-            mask = np.where((band_coord % num_frames) == k, 0.55, 1.0).astype(np.float32)
-            mask = cv2.GaussianBlur(mask, (3, 3), 0.5)
-            alpha = (fg_np[..., 3].astype(np.float32) / 255.0) * mask
+            hatched_fg = self._apply_diagonal_hatch(fg_layer, phase=k)
+            fg_np = np.array(hatched_fg)
+            alpha = fg_np[..., 3].astype(np.float32) / 255.0
             comp = bg_np * (1.0 - alpha[..., None]) + fg_np[..., :3].astype(np.float32) * alpha[..., None]
             comp = np.clip(comp + delta, 0.0, 255.0).round().astype(np.uint8)
             frames.append(Image.fromarray(comp, mode="RGB"))

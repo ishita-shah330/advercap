@@ -155,7 +155,7 @@ class AdverCapEngine:
         secret_token = (token or self.tools.new_token()).upper()
         bg, fg_layer, _ = self.tools.render_layers(secret_token)
         comp = bg.convert("RGBA")
-        comp.alpha_composite(fg_layer)
+        comp.alpha_composite(self.tools._apply_diagonal_hatch(fg_layer, phase=0))
         base_img = comp.convert("RGB")
 
         chosen_img = base_img
