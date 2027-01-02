@@ -90,7 +90,7 @@ def test_animated_webp_stroke_split_and_luminance(webapp):
     lum = 0.299 * bg_arr[..., 0] + 0.587 * bg_arr[..., 1] + 0.114 * bg_arr[..., 2]
     assert 95.0 <= float(lum.mean()) <= 155.0
 
-    # Verify each of the 3 frames renders strictly ~50% of foreground pixels while union is 100%
+    # Verify each of the 3 frames renders overlapping 2-of-3 phases (~66.7%) while union is 100%
     fg_alpha = np.asarray(fg_layer)[..., 3] > 20
     fg_total = int(fg_alpha.sum())
     assert fg_total > 0
@@ -99,7 +99,7 @@ def test_animated_webp_stroke_split_and_luminance(webapp):
         hatched = tools._apply_diagonal_hatch(fg_layer, phase=phase)
         frame_alpha = np.asarray(hatched)[..., 3] > 20
         ratio = float(frame_alpha.sum()) / float(fg_total)
-        assert 0.45 <= ratio <= 0.55
+        assert 0.60 <= ratio <= 0.72
         covered |= frame_alpha
     assert int(covered.sum()) == fg_total
 

@@ -123,7 +123,9 @@ class CaptchaTools:
         bg = bg + (target - lum)[..., None]
         bg_img = Image.fromarray(np.clip(bg, 20, 235).astype(np.uint8), mode="RGB")
 
-        # Scatter warm orange/pink noise blotches across background to defeat Red > Blue filters
+        # Scatter warm orange/pink noise blotches along top/bottom margins only,
+        # keeping the center horizontal text band in cooler medium-contrast tones
+        # so first/last letters are never swallowed by pink/orange blotches.
         blotch_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
         blotch_draw = ImageDraw.Draw(blotch_layer)
         blotch_colors = warm_palette or [
@@ -131,17 +133,20 @@ class CaptchaTools:
             self._color_at_luminance((248, 68, 138), lum_center),
             self._color_at_luminance((255, 128, 42), lum_center),
         ]
-        for _ in range(18):
-            cx = random.uniform(-10, self.W + 10)
-            cy = random.uniform(-6, self.H + 6)
-            rx = random.uniform(10, 19)
-            ry = random.uniform(8, 15)
-            col = (*random.choice(blotch_colors), random.randint(85, 118))
+        for idx in range(16):
+            cx = random.uniform(-8, self.W + 8)
+            cy = random.uniform(-4.0, 12.0) if (idx % 2 == 0) else random.uniform(self.H - 12.0, self.H + 4.0)
+            rx = random.uniform(12, 24)
+            ry = random.uniform(6, 11)
+            col = (*random.choice(blotch_colors), random.randint(85, 120))
             blotch_draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=col)
 
-        # Soften blotches so they break color thresholding without obscuring foreground edges
         blotch_np = np.array(blotch_layer)
-        blotch_np = cv2.GaussianBlur(blotch_np, (15, 15), 4.0)
+        blotch_np = cv2.GaussianBlur(blotch_np, (13, 13), 3.2)
+        # Attenuate any bleed into the center text band (y = 18..H-18)
+        y_coords = np.arange(self.H, dtype=np.float32)[:, None]
+        edge_weight = np.clip(np.maximum((20.0 - y_coords) / 14.0, (y_coords - (self.H - 20.0)) / 14.0), 0.0, 1.0)
+        blotch_np[..., 3] = (blotch_np[..., 3].astype(np.float32) * edge_weight).astype(np.uint8)
         comp = bg_img.convert("RGBA")
         comp.alpha_composite(Image.fromarray(blotch_np, mode="RGBA"))
         return comp.convert("RGB")
@@ -204,18 +209,16 @@ class CaptchaTools:
 
     def _apply_diagonal_hatch(self, fg_layer: Image.Image, phase: int = 0) -> Image.Image:
         """
-        Slice foreground layer so each frame renders ~50% of character segments
-        (6px diagonal stroke / 6px empty gap per 12px period), alternating across 3 frames:
-          frame 0 -> {0,1,2}, frame 1 -> {2,3,4}, frame 2 -> {4,5,0}
-        6px gaps cut cleanly through letter stems/loops so single frozen frames
-        show disconnected half-letters while the animated loop fuses into full text.
+        Divide diagonal stripes into 3 phases (A=0, B=1, C=2) and render 2-of-3
+        overlapping phases per frame (~66.7% visible):
+          frame 0 -> A+B ({0,1}), frame 1 -> B+C ({1,2}), frame 2 -> C+A ({2,0})
         """
         fg_np = np.array(fg_layer)
         yy, xx = np.indices((self.H, self.W))
-        band = ((xx + yy) // 2) % 6
-        shift = (phase % 3) * 2
-        allowed = {(shift + d) % 6 for d in range(3)}
-        hatch = np.isin(band, list(allowed)).astype(np.float32)
+        stripe_phase = ((xx + yy) // 3) % 3
+        p0 = phase % 3
+        p1 = (phase + 1) % 3
+        hatch = ((stripe_phase == p0) | (stripe_phase == p1)).astype(np.float32)
         hatched = fg_np.copy()
         hatched[..., 3] = np.clip(fg_np[..., 3].astype(np.float32) * hatch, 0, 255).astype(np.uint8)
         return Image.fromarray(hatched, mode="RGBA")
@@ -364,7 +367,7 @@ class CaptchaTools:
                 format="WEBP",
                 save_all=True,
                 append_images=frames[1:],
-                duration=65,
+                duration=50,
                 loop=0,
                 quality=90,
             )
