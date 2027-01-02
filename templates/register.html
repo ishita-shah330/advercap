@@ -47,7 +47,7 @@
       </li>
       <li class="step-item">
         <span class="step-num">3</span>
-        <div><strong>Server Verify:</strong> Post <code>secret_key</code>, <code>advercap_challenge_id</code>, and <code>advercap_answer</code> to <code>{{ server_origin }}/api/verify</code>.</div>
+        <div><strong>Server Verify:</strong> The widget exchanges <code>site_key</code>, <code>challenge_id</code>, and <code>answer</code> at <code>/api/verify</code> for a signed <code>advercap_verification_token</code>; your backend posts that token + your private <code>secret_key</code> to <code>{{ server_origin }}/api/siteverify</code>.</div>
       </li>
       <li class="step-item">
         <span class="step-num">4</span>
@@ -89,10 +89,9 @@
     <button type="button" class="copy-btn" onclick="copyBlock('py-snippet', this)">Copy</button>
     <pre id="py-snippet"><code>import requests
 
-resp = requests.post("{{ server_origin }}/api/verify", json={
+resp = requests.post("{{ server_origin }}/api/siteverify", json={
     "secret_key": "{{ created_site.secret_key }}",
-    "challenge_id": request.form["advercap_challenge_id"],
-    "answer": request.form["advercap_answer"],
+    "verification_token": request.form["advercap_verification_token"],
 }).json()
 
 if resp.get("success"):

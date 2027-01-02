@@ -6,7 +6,10 @@ import base64
 from collections import defaultdict, deque
 import csv
 from functools import wraps
+import hashlib
+import hmac
 import io
+import json
 import os
 import secrets
 import threading
@@ -34,10 +37,13 @@ class ApiService:
     RATE: int = config.RATE
     WINDOW: int = config.WINDOW
 
-    def __init__(self, db: Database, engine: AdverCapEngine) -> None:
+    def __init__(self, db: Database, engine: AdverCapEngine, signing_key: str | None = None) -> None:
         self.db = db
         self.engine = engine
+        self.signing_key = (signing_key or secrets.token_hex(24)).encode("utf-8")
         self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._consumed_tokens: dict[str, float] = {}
+        self._token_lock = threading.Lock()
 
     def _limited(self, key: str) -> bool:
         """Sliding-window rate limiter returning True when `key` exceeds RATE in WINDOW."""
@@ -149,16 +155,74 @@ class ApiService:
             }
         )
 
-    def verify_payload(self, secret_key: str, challenge_id: str, answer: str) -> tuple[dict[str, Any], int]:
-        """Core server-to-server challenge verification logic."""
-        if not secret_key or not challenge_id:
-            return {"ok": False, "success": False, "error": "missing_credentials_or_challenge"}, 400
+    def _sign_verification_token(
+        self,
+        site_key: str,
+        challenge_id: str,
+        epsilon: float,
+        bot_blinded: bool,
+    ) -> str:
+        """Create a short-lived (60s) HMAC-SHA256 verification_token for server /api/siteverify."""
+        payload = {
+            "jti": secrets.token_urlsafe(12),
+            "site_key": site_key,
+            "challenge_id": challenge_id,
+            "epsilon": float(epsilon),
+            "bot_blinded": bool(bot_blinded),
+            "exp": time.time() + self.TTL,
+        }
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        body_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        sig = hmac.new(self.signing_key, body_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{body_b64}.{sig}"
 
-        row, err = self.db.consume_challenge_for_verify(challenge_id=challenge_id, secret_key=secret_key)
+    def _decode_verification_token(self, token: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Verify HMAC signature, expiry, and single-use consumption of a verification_token."""
+        if not token or "." not in token:
+            return None, "invalid_verification_token"
+        body_b64, sig = token.rsplit(".", 1)
+        expected_sig = hmac.new(self.signing_key, body_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None, "invalid_verification_token"
+
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception:
+            return None, "invalid_verification_token"
+
+        now = time.time()
+        if now > float(payload.get("exp", 0.0)):
+            return None, "verification_token_expired"
+
+        jti = payload.get("jti", "")
+        with self._token_lock:
+            stale = [k for k, exp_ts in self._consumed_tokens.items() if exp_ts < now]
+            for k in stale:
+                del self._consumed_tokens[k]
+            if not jti or jti in self._consumed_tokens:
+                return None, "verification_token_already_used"
+            self._consumed_tokens[jti] = float(payload["exp"])
+
+        return payload, None
+
+    def verify_payload(self, site_key: str, challenge_id: str, answer: str) -> tuple[dict[str, Any], int]:
+        """Frontend verification using only public site_key, challenge_id, and answer."""
+        if not site_key or not challenge_id:
+            return {"ok": False, "success": False, "error": "missing_site_key_or_challenge"}, 400
+
+        site = self.db.get_site(site_key)
+        if not site:
+            return {"ok": False, "success": False, "error": "invalid_site_key"}, 404
+
+        if not self._origin_ok(site["domain"], is_demo=(site_key == config.DEMO_SITE_KEY)):
+            return {"ok": False, "success": False, "error": "origin_not_allowed"}, 403
+
+        row, err = self.db.consume_challenge_by_site(challenge_id=challenge_id, site_key=site_key)
         if err == "challenge_not_found_or_used":
             return {"ok": False, "success": False, "error": err}, 404
-        if err == "invalid_secret_key":
-            return {"ok": False, "success": False, "error": err}, 401
+        if err == "site_key_mismatch":
+            return {"ok": False, "success": False, "error": err}, 403
 
         now = time.time()
         expired = now > float(row["expires"])
@@ -177,18 +241,27 @@ class ApiService:
             site_key=row["site_key"],
         )
 
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "success": human_ok,
             "expired": expired,
             "epsilon": float(row["epsilon"]),
             "bot_blinded": bool(row["blinded"]),
-        }, 200
+        }
+        if human_ok:
+            resp["verification_token"] = self._sign_verification_token(
+                site_key=site_key,
+                challenge_id=challenge_id,
+                epsilon=float(row["epsilon"]),
+                bot_blinded=bool(row["blinded"]),
+            )
+            resp["expires_in"] = self.TTL
+        return resp, 200
 
     def verify(self):
-        """HTTP endpoint called by customer website servers to verify a visitor's answer."""
+        """Frontend endpoint verifying challenge_id + answer with public site_key (no secret_key)."""
         payload = request.get_json(silent=True) or request.form
-        secret_key = (payload.get("secret_key") or "").strip()
+        site_key = (payload.get("site_key") or "").strip()
         challenge_id = (payload.get("challenge_id") or "").strip()
         answer = (payload.get("answer") or "").strip()
 
@@ -196,7 +269,45 @@ class ApiService:
         if self._limited(f"ver:{client_ip}"):
             return jsonify({"ok": False, "success": False, "error": "rate_limit_exceeded"}), 429
 
-        body, status = self.verify_payload(secret_key=secret_key, challenge_id=challenge_id, answer=answer)
+        body, status = self.verify_payload(site_key=site_key, challenge_id=challenge_id, answer=answer)
+        return jsonify(body), status
+
+    def siteverify_payload(self, secret_key: str, verification_token: str) -> tuple[dict[str, Any], int]:
+        """Server-to-server verification of signed verification_token using private secret_key."""
+        if not secret_key or not verification_token:
+            return {"ok": False, "success": False, "error": "missing_secret_or_verification_token"}, 400
+
+        payload, err = self._decode_verification_token(verification_token)
+        if err or not payload:
+            return {"ok": False, "success": False, "error": err or "invalid_verification_token"}, 400
+
+        site = self.db.get_site(payload["site_key"])
+        if not site or self.db.sha(secret_key) != site["secret_hash"]:
+            return {"ok": False, "success": False, "error": "invalid_secret_key"}, 401
+
+        return {
+            "ok": True,
+            "success": True,
+            "site_key": payload["site_key"],
+            "challenge_id": payload["challenge_id"],
+            "epsilon": payload["epsilon"],
+            "bot_blinded": payload["bot_blinded"],
+        }, 200
+
+    def siteverify(self):
+        """Server-to-server endpoint called by customer backends with secret_key + verification_token."""
+        payload = request.get_json(silent=True) or request.form
+        secret_key = (payload.get("secret_key") or "").strip()
+        verification_token = (payload.get("verification_token") or "").strip()
+
+        client_ip = request.remote_addr or "unknown"
+        if self._limited(f"sver:{client_ip}"):
+            return jsonify({"ok": False, "success": False, "error": "rate_limit_exceeded"}), 429
+
+        body, status = self.siteverify_payload(
+            secret_key=secret_key,
+            verification_token=verification_token,
+        )
         return jsonify(body), status
 
     def health(self):
@@ -226,7 +337,7 @@ class WebApp:
 
         self.tools = CaptchaTools()
         self.engine = AdverCapEngine(pretrained=pretrained, tools=self.tools)
-        self.api = ApiService(db=self.db, engine=self.engine)
+        self.api = ApiService(db=self.db, engine=self.engine, signing_key=self.secret_key)
         self._bench_lock = threading.Lock()
         self._bench_state: dict[str, Any] = {
             "running": False,
@@ -286,6 +397,12 @@ class WebApp:
             if request.method == "OPTIONS":
                 return ("", 204)
             return self.api.verify()
+
+        @app.route("/api/siteverify", methods=["POST", "OPTIONS"])
+        def api_siteverify():
+            if request.method == "OPTIONS":
+                return ("", 204)
+            return self.api.siteverify()
 
         @app.route("/api/health", methods=["GET"])
         def api_health():
@@ -445,17 +562,15 @@ class WebApp:
         return redirect(url_for("login"))
 
     def gate(self):
-        """Demo customer signup page protected by the AdverCAP JS widget."""
+        """Demo customer signup page protected by the AdverCAP JS widget + server siteverify."""
         result = None
         submitted_user = ""
         if request.method == "POST":
             submitted_user = (request.form.get("username") or "").strip()
-            challenge_id = (request.form.get("advercap_challenge_id") or "").strip()
-            answer = (request.form.get("advercap_answer") or "").strip()
-            result, _ = self.api.verify_payload(
+            verification_token = (request.form.get("advercap_verification_token") or "").strip()
+            result, _ = self.api.siteverify_payload(
                 secret_key=config.DEMO_SECRET_KEY,
-                challenge_id=challenge_id,
-                answer=answer,
+                verification_token=verification_token,
             )
 
         return render_template(

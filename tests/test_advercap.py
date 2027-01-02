@@ -84,14 +84,27 @@ def test_animated_webp_stroke_split_and_luminance(webapp):
     import numpy as np
 
     tools = webapp.tools
-    bg, fg_layer, _ = tools.render_layers("M6UQ4")
+    bg, fg_layer, _ = tools.render_layers("F47QK")
     # Background luminance stays in mid-tone equalized band rather than bright 245 white
     bg_arr = np.asarray(bg, dtype=np.float32)
     lum = 0.299 * bg_arr[..., 0] + 0.587 * bg_arr[..., 1] + 0.114 * bg_arr[..., 2]
     assert 95.0 <= float(lum.mean()) <= 155.0
 
+    # Verify each of the 3 frames renders strictly ~50% of foreground pixels while union is 100%
+    fg_alpha = np.asarray(fg_layer)[..., 3] > 20
+    fg_total = int(fg_alpha.sum())
+    assert fg_total > 0
+    covered = np.zeros_like(fg_alpha, dtype=bool)
+    for phase in range(3):
+        hatched = tools._apply_diagonal_hatch(fg_layer, phase=phase)
+        frame_alpha = np.asarray(hatched)[..., 3] > 20
+        ratio = float(frame_alpha.sum()) / float(fg_total)
+        assert 0.45 <= ratio <= 0.55
+        covered |= frame_alpha
+    assert int(covered.sum()) == fg_total
+
     comp = bg.convert("RGBA")
-    comp.alpha_composite(fg_layer)
+    comp.alpha_composite(tools._apply_diagonal_hatch(fg_layer, phase=0))
     base_img = comp.convert("RGB")
     adv_img = webapp.engine.mi_fgsm(base_img, config.DEFAULT_EPSILON, steps=4, eot_samples=1)
     frames = tools.build_animated_frames(bg, fg_layer, base_img, adv_img, num_frames=3)
@@ -111,7 +124,7 @@ def test_api_generate_and_verify_flow(webapp, monkeypatch):
     assert h.status_code == 200
     assert h.get_json()["status"] == "ok"
 
-    # 2. Generate CAPTCHA (never exposes answer token or seed; 60s TTL)
+    # 2. Generate CAPTCHA (never exposes answer token, seed, or secret_key; 60s TTL)
     gen_res = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY})
     assert gen_res.status_code == 200
     assert "no-store" in gen_res.headers.get("Cache-Control", "")
@@ -121,47 +134,99 @@ def test_api_generate_and_verify_flow(webapp, monkeypatch):
     assert gen_json["image"].startswith(("data:image/webp;base64,", "data:image/png;base64,"))
     assert gen_json["bot_blinded"] is True
     assert "W9X4K" not in gen_res.get_data(as_text=True)
+    assert config.DEMO_SECRET_KEY not in gen_res.get_data(as_text=True)
     challenge_id = gen_json["challenge_id"]
 
-    # 3. Verify with wrong secret key is rejected without consuming challenge
-    bad_sec = client.post(
+    # 3. Frontend /api/verify with wrong site_key is rejected without consuming challenge
+    bad_site = client.post(
         "/api/verify",
         json={
-            "secret_key": "wrong_secret",
+            "site_key": "wrong_site",
             "challenge_id": challenge_id,
             "answer": "W9X4K",
         },
     )
-    assert bad_sec.status_code == 401
+    assert bad_site.status_code == 404
 
-    # 4. Verify with valid secret key and correct answer succeeds
+    # 4. Frontend /api/verify with public site_key + answer returns signed verification_token
     ver_res = client.post(
         "/api/verify",
         json={
-            "secret_key": config.DEMO_SECRET_KEY,
+            "site_key": config.DEMO_SITE_KEY,
             "challenge_id": challenge_id,
             "answer": "w9x4k",
         },
     )
     assert ver_res.status_code == 200
-    assert ver_res.get_json()["success"] is True
+    ver_json = ver_res.get_json()
+    assert ver_json["success"] is True
+    v_token = ver_json["verification_token"]
+    assert v_token
+    assert config.DEMO_SECRET_KEY not in ver_res.get_data(as_text=True)
 
-    # 5. Replay attack fails because challenge was deleted
+    # 5. Replay attack on /api/verify fails because challenge was deleted
     replay = client.post(
         "/api/verify",
         json={
-            "secret_key": config.DEMO_SECRET_KEY,
+            "site_key": config.DEMO_SITE_KEY,
             "challenge_id": challenge_id,
             "answer": "W9X4K",
         },
     )
     assert replay.status_code == 404
 
-    # 6. Experiment was logged to SQLite
+    # 6. Server-to-server /api/siteverify rejects wrong secret_key with 401
+    # (Use a fresh challenge so we also verify single-use token replay protection)
+    gen2 = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY}).get_json()
+    v2_token = client.post(
+        "/api/verify",
+        json={"site_key": config.DEMO_SITE_KEY, "challenge_id": gen2["challenge_id"], "answer": "W9X4K"},
+    ).get_json()["verification_token"]
+
+    bad_sec = client.post(
+        "/api/siteverify",
+        json={"secret_key": "wrong_secret", "verification_token": v2_token},
+    )
+    assert bad_sec.status_code == 401
+
+    # 7. Valid /api/siteverify succeeds, and token replay is rejected
+    sv_ok = client.post(
+        "/api/siteverify",
+        json={"secret_key": config.DEMO_SECRET_KEY, "verification_token": v_token},
+    )
+    assert sv_ok.status_code == 200
+    assert sv_ok.get_json()["success"] is True
+    sv_replay = client.post(
+        "/api/siteverify",
+        json={"secret_key": config.DEMO_SECRET_KEY, "verification_token": v_token},
+    )
+    assert sv_replay.status_code == 400
+
+    # 8. Demo Gate HTML never exposes DEMO_SECRET_KEY and accepts valid verification_token
+    _login(client, config.DEFAULT_CUSTOMER_USER, config.DEFAULT_CUSTOMER_PASS)
+    gate_html = client.get("/gate").get_data(as_text=True)
+    assert config.DEMO_SECRET_KEY not in gate_html
+
+    gen3 = client.post("/api/generate", json={"site_key": config.DEMO_SITE_KEY}).get_json()
+    v3_token = client.post(
+        "/api/verify",
+        json={"site_key": config.DEMO_SITE_KEY, "challenge_id": gen3["challenge_id"], "answer": "W9X4K"},
+    ).get_json()["verification_token"]
+    gate_post = client.post(
+        "/gate",
+        data={
+            "username": "ishita_demo",
+            "email": "ishita@example.com",
+            "advercap_verification_token": v3_token,
+        },
+    )
+    assert gate_post.status_code == 200
+    assert b"Human Verified!" in gate_post.data
+
+    # 9. Experiments were logged to SQLite
     exps = webapp.db.fetch_experiments()
-    assert len(exps) == 1
-    assert exps[0]["human_ok"] == 1
-    assert exps[0]["bot_blinded"] == 1
+    assert len(exps) == 3
+    assert all(e["human_ok"] == 1 and e["bot_blinded"] == 1 for e in exps)
 
 
 def _login(client, username: str, password: str):
@@ -426,17 +491,18 @@ def test_benchmark_defaults_and_ttl_expiry(webapp, monkeypatch):
     client = webapp.app.test_client()
     exp_resp = client.post(
         "/api/verify",
-        json={"secret_key": config.DEMO_SECRET_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
+        json={"site_key": config.DEMO_SITE_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
     )
     assert exp_resp.status_code == 200
     exp_json = exp_resp.get_json()
     assert exp_json["success"] is False
     assert exp_json["expired"] is True
+    assert "verification_token" not in exp_json
     # Second attempt is immediately invalidated
     assert (
         client.post(
             "/api/verify",
-            json={"secret_key": config.DEMO_SECRET_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
+            json={"site_key": config.DEMO_SITE_KEY, "challenge_id": "expired_ch", "answer": "K9P2M"},
         ).status_code
         == 404
     )

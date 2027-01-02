@@ -1,6 +1,8 @@
 /**
  * AdverCAP Embeddable Widget (matches UML Class Diagram: Widget.load / Widget.refresh)
- * Includes Render cold-start loading state and automatic retry with backoff.
+ * Frontend submits only public site_key + challenge_id + answer to /api/verify to obtain
+ * a short-lived signed verification_token; the customer server validates that token via
+ * /api/siteverify with its private secret_key.
  */
 (function (global) {
   "use strict";
@@ -38,7 +40,10 @@
         ""
       );
       this.challengeId = "";
+      this.verificationToken = "";
+      this._verifying = false;
       this._buildUI();
+      this._bindFormSubmit();
     }
 
     _buildUI() {
@@ -73,6 +78,10 @@
       this.hiddenIdEl.type = "hidden";
       this.hiddenIdEl.name = "advercap_challenge_id";
 
+      this.hiddenTokenEl = document.createElement("input");
+      this.hiddenTokenEl.type = "hidden";
+      this.hiddenTokenEl.name = "advercap_verification_token";
+
       this.answerEl = document.createElement("input");
       this.answerEl.type = "text";
       this.answerEl.name = "advercap_answer";
@@ -80,6 +89,10 @@
       this.answerEl.placeholder = "Type the characters shown above";
       this.answerEl.autocomplete = "off";
       this.answerEl.required = true;
+      this.answerEl.addEventListener("input", () => {
+        this.verificationToken = "";
+        this.hiddenTokenEl.value = "";
+      });
 
       this.statusEl = document.createElement("div");
       this.statusEl.className = "advercap-status";
@@ -89,18 +102,48 @@
       this.container.appendChild(header);
       this.container.appendChild(visualRow);
       this.container.appendChild(this.hiddenIdEl);
+      this.container.appendChild(this.hiddenTokenEl);
       this.container.appendChild(this.answerEl);
       this.container.appendChild(this.statusEl);
     }
 
-    async _fetchChallengeWithTimeout(timeoutMs) {
+    _bindFormSubmit() {
+      const form = this.container.closest("form");
+      if (!form) return;
+
+      form.addEventListener("submit", async (evt) => {
+        if (this.hiddenTokenEl.value) {
+          return;
+        }
+        evt.preventDefault();
+        if (this._verifying) return;
+
+        const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+        const origLabel = submitBtn ? submitBtn.textContent : "";
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Verifying CAPTCHA...";
+        }
+
+        const ok = await this.verify();
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
+        if (ok) {
+          HTMLFormElement.prototype.submit.call(form);
+        }
+      });
+    }
+
+    async _fetchWithTimeout(url, bodyObj, timeoutMs) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        return await fetch(`${this.apiBase}/api/generate`, {
+        return await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ site_key: this.siteKey }),
+          body: JSON.stringify(bodyObj),
           signal: controller.signal,
         });
       } finally {
@@ -114,6 +157,8 @@
         return;
       }
 
+      this.verificationToken = "";
+      this.hiddenTokenEl.value = "";
       this.refreshBtn.disabled = true;
       this.metaEl.textContent = "Generating MI-FGSM...";
       this.statusEl.textContent = "";
@@ -130,7 +175,11 @@
       try {
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           try {
-            const res = await this._fetchChallengeWithTimeout(25000);
+            const res = await this._fetchWithTimeout(
+              `${this.apiBase}/api/generate`,
+              { site_key: this.siteKey },
+              25000
+            );
             const data = await res.json().catch(() => ({}));
 
             if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts) {
@@ -153,7 +202,7 @@
             const botState = data.bot_blinded ? "OCR Fooled" : "Protected";
             this.metaEl.textContent = `ε=${data.epsilon} · ${botState}`;
             return;
-          } catch (err) {
+          } catch (_) {
             if (attempt < maxAttempts) {
               this.metaEl.textContent = `Retrying (${attempt}/${maxAttempts})...`;
               this.statusEl.textContent = "Waking AdverCAP server, please wait...";
@@ -170,12 +219,56 @@
       }
     }
 
+    async verify() {
+      const answer = (this.answerEl.value || "").trim();
+      if (!this.challengeId || !answer) {
+        this._setError("Please enter the CAPTCHA characters.");
+        return false;
+      }
+
+      this._verifying = true;
+      this.statusEl.textContent = "Checking CAPTCHA...";
+      this.statusEl.className = "advercap-status muted";
+
+      try {
+        const res = await this._fetchWithTimeout(
+          `${this.apiBase}/api/verify`,
+          {
+            site_key: this.siteKey,
+            challenge_id: this.challengeId,
+            answer: answer,
+          },
+          20000
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.success && data.verification_token) {
+          this.verificationToken = data.verification_token;
+          this.hiddenTokenEl.value = data.verification_token;
+          this.statusEl.textContent = "Verified — submitting form...";
+          this.statusEl.className = "advercap-status";
+          return true;
+        }
+
+        const reason = data.expired
+          ? "Challenge expired (60s TTL). Loading a new one..."
+          : "Incorrect CAPTCHA. Loading a new challenge...";
+        await this.load();
+        this._setError(reason);
+        return false;
+      } catch (_) {
+        this._setError("Verification request failed. Please try again.");
+        return false;
+      } finally {
+        this._verifying = false;
+      }
+    }
+
     refresh() {
       return this.load();
     }
 
     _setError(msg) {
-      this.metaEl.textContent = "Unavailable";
+      this.metaEl.textContent = "Action needed";
       this.statusEl.textContent = msg;
       this.statusEl.className = "advercap-status advercap-error";
     }

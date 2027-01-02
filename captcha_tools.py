@@ -204,13 +204,18 @@ class CaptchaTools:
 
     def _apply_diagonal_hatch(self, fg_layer: Image.Image, phase: int = 0) -> Image.Image:
         """
-        Slice foreground layer with a 60/40 diagonal hatch duty cycle:
-        3px stroke (60%) / 2px background gap (40%) per period of 5px.
+        Slice foreground layer so each frame renders ~50% of character segments
+        (6px diagonal stroke / 6px empty gap per 12px period), alternating across 3 frames:
+          frame 0 -> {0,1,2}, frame 1 -> {2,3,4}, frame 2 -> {4,5,0}
+        6px gaps cut cleanly through letter stems/loops so single frozen frames
+        show disconnected half-letters while the animated loop fuses into full text.
         """
         fg_np = np.array(fg_layer)
         yy, xx = np.indices((self.H, self.W))
-        hatch = (((xx + yy + phase * 2) % 5) < 3).astype(np.float32)
-        hatch = cv2.GaussianBlur(hatch, (3, 3), 0.3)
+        band = ((xx + yy) // 2) % 6
+        shift = (phase % 3) * 2
+        allowed = {(shift + d) % 6 for d in range(3)}
+        hatch = np.isin(band, list(allowed)).astype(np.float32)
         hatched = fg_np.copy()
         hatched[..., 3] = np.clip(fg_np[..., 3].astype(np.float32) * hatch, 0, 255).astype(np.uint8)
         return Image.fromarray(hatched, mode="RGBA")

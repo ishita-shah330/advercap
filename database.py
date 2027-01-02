@@ -400,6 +400,32 @@ class Database:
             self._exec(conn, "DELETE FROM challenges WHERE id = ?", (challenge_id,))
             return dict(row), None
 
+    def consume_challenge_by_site(
+        self,
+        challenge_id: str,
+        site_key: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Validate site_key and atomically consume a challenge for frontend /api/verify."""
+        with self._tx() as conn:
+            row = self._exec(
+                conn,
+                """
+                SELECT id, answer_hash, site_key, epsilon, ocr_output, blinded, expires
+                FROM challenges
+                WHERE id = ?
+                """,
+                (challenge_id,),
+            ).fetchone()
+
+            if not row:
+                return None, "challenge_not_found_or_used"
+
+            if row["site_key"] != site_key:
+                return None, "site_key_mismatch"
+
+            self._exec(conn, "DELETE FROM challenges WHERE id = ?", (challenge_id,))
+            return dict(row), None
+
     def prune_expired_challenges(self, now_ts: float) -> int:
         """Delete expired challenges from the challenges table."""
         with self._tx() as conn:

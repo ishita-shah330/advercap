@@ -4,11 +4,11 @@ Web-based CAPTCHA generation, verification, and analytics platform using **PyTor
 
 ## Project Structure
 
-- `config.py` — Constants (`TTL=120`, `RATE=30/60s`, `EPS_SCHEDULE`, CAPTCHA size, Tesseract detection)
-- `database.py` — `Database` class managing SQLite `sites`, `challenges`, and `experiments` tables + SHA-256 hashing
-- `captcha_tools.py` — `CaptchaTools` for token generation, Pillow rendering, OpenCV preprocessing, and Tesseract OCR testing
-- `engine.py` — `AdverCapEngine` implementing `ResNet18` FGSM perturbation and the adaptive `"fooled or cap"` loop
-- `app.py` — Flask `ApiService` (`/api/generate`, `/api/verify`, `/api/health`) and `WebApp` (`/gate`, `/register`, `/analytics`)
+- `config.py` — Constants (`TTL=60`, `RATE=30/60s`, `EPS_SCHEDULE`, `CHARSET`, CAPTCHA size, Tesseract detection)
+- `database.py` — `Database` class managing SQLite/PostgreSQL `sites`, `challenges`, `experiments`, `users`, and `email_logs` tables + SHA-256 hashing
+- `captcha_tools.py` — `CaptchaTools` for token generation, luminance-equalized rendering, 3-frame WebP stroke splitting, OpenCV preprocessing, and Tesseract OCR testing
+- `engine.py` — `AdverCapEngine` implementing `ResNet18` MI-FGSM + EoT perturbation and the adaptive OCR check loop
+- `app.py` — Flask `ApiService` (`/api/generate`, `/api/verify`, `/api/siteverify`, `/api/health`) and `WebApp` (`/gate`, `/register`, `/analytics`, `/database`)
 - `evaluate.py` — CLI/UI batch benchmark generating Pandas metrics and Matplotlib/Seaborn charts
 - `static/widget.js` — Embeddable native JavaScript `AdverCapWidget` (`load()`, `refresh()`)
 - `templates/` — HTML5/CSS3 frontend templates
@@ -33,5 +33,5 @@ Web-based CAPTCHA generation, verification, and analytics platform using **PyTor
 ## How Other Websites Integrate AdverCAP
 
 1. **Register Website:** Website owner visits `/register`, submits their website name and allowed domain(s), and receives a public `site_key` and private `secret_key`.
-2. **Embed Widget (Frontend):** Add the widget `<div class="advercap-widget" data-site-key="YOUR_SITE_KEY"></div>` inside any `<form>` and load `<script src="http://YOUR_ADVERCAP_HOST:5000/static/widget.js" defer></script>`.
-3. **Verify Submission (Backend):** On form submit, the customer's server reads `advercap_challenge_id` and `advercap_answer`, sends a `POST` request with `secret_key` to `/api/verify`, and checks `response.json()["success"] == True` before allowing the action.
+2. **Embed Widget (Frontend):** Add `<div class="advercap-widget" data-site-key="YOUR_SITE_KEY"></div>` inside any `<form>` and load `<script src="http://YOUR_ADVERCAP_HOST:5000/static/widget.js" defer></script>`. On submit, `widget.js` sends `site_key`, `challenge_id`, and `answer` to `/api/verify` and attaches a short-lived signed `advercap_verification_token`.
+3. **Verify Submission (Backend):** On form POST, the customer's server reads `advercap_verification_token`, sends a `POST` request with its private `secret_key` to `/api/siteverify`, and checks `response.json()["success"] == True` before allowing the action.

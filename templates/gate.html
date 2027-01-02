@@ -74,7 +74,7 @@
       </li>
       <li class="step-item">
         <span class="step-num">4</span>
-        <div><strong>60s Single-Use Verify:</strong> Submits <code>secret_key</code>, <code>challenge_id</code>, and <code>answer</code> to <code>/api/verify</code>, invalidating the challenge after 1 attempt.</div>
+        <div><strong>Separated Key Verify (<code>site_key</code> vs <code>secret_key</code>):</strong> The browser submits only public <code>site_key</code>, <code>challenge_id</code>, and <code>answer</code> to <code>/api/verify</code> to obtain a short-lived signed <code>verification_token</code>; this server then validates that token via <code>/api/siteverify</code> using its private <code>secret_key</code>.</div>
       </li>
     </ol>
     <p class="muted" style="margin-top:1.1rem; margin-bottom:0;">
