@@ -403,6 +403,13 @@ def test_benchmark_defaults_and_ttl_expiry(webapp, monkeypatch):
     assert config.BENCHMARK_SAMPLES == 50
     assert config.BENCHMARK_EPSILONS == [0.0, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07]
 
+    # Verify ambiguous look-alike glyphs are excluded from generated tokens
+    for _ in range(40):
+        tok = webapp.tools.new_token()
+        assert len(tok) == config.TOKEN_LEN
+        assert set(tok).issubset(set(config.CHARSET))
+        assert set(tok).isdisjoint(set("0O1IL8B"))
+
     monkeypatch.setattr(webapp.tools, "ocr", lambda _img: "FOOLED")
     monkeypatch.setattr(webapp.tools, "new_token", lambda n=5: "K9P2M")
 

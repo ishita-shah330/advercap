@@ -154,27 +154,31 @@ class CaptchaTools:
         count: int | None = None,
     ) -> Image.Image:
         """
-        Draw 1-2 bright curved distractor arcs (~60% of font stroke thickness: 3px)
-        using the exact same striped neon pink/orange + violet pattern as the letters
-        so they receive matching 60/40 diagonal hatching downstream.
+        Draw 1-2 thin curved distractor arcs (2px) crossing directly through the
+        middle of the text band using the same pink/orange + diagonal hatch pattern.
         """
         n_arcs = count if count is not None else random.randint(1, 2)
         arc_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
         gy, gx = np.indices((self.H, self.W))
 
-        for _ in range(n_arcs):
+        mid_targets = [self.H * 0.41, self.H * 0.59]
+        random.shuffle(mid_targets)
+
+        for idx in range(n_arcs):
             single = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
             s_draw = ImageDraw.Draw(single)
 
-            # Smooth quadratic Bezier arc sweeping across the text region
-            y0 = random.uniform(14, self.H - 14)
-            y2 = random.uniform(14, self.H - 14)
-            cy = float(np.clip((y0 + y2) / 2.0 + random.choice([-1, 1]) * random.uniform(16, 28), 6, self.H - 6))
+            # Solve quadratic Bezier control point so the curve crosses right through the text middle
+            ym = mid_targets[idx % len(mid_targets)] + random.uniform(-3.0, 3.0)
+            y0 = random.uniform(14.0, self.H - 14.0)
+            y2 = random.uniform(14.0, self.H - 14.0)
+            cy = float(np.clip(2.0 * ym - 0.5 * (y0 + y2), 4.0, self.H - 4.0))
+
             p0 = (-6.0, y0)
-            p1 = (self.W * random.uniform(0.35, 0.65), cy)
+            p1 = (self.W * random.uniform(0.40, 0.60), cy)
             p2 = (self.W + 6.0, y2)
 
-            ts = np.linspace(0.0, 1.0, 48)
+            ts = np.linspace(0.0, 1.0, 52)
             pts = [
                 (
                     float((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t**2 * p2[0]),
@@ -182,13 +186,14 @@ class CaptchaTools:
                 )
                 for t in ts
             ]
+            # Pink/orange foreground-matched stroke (thin 2px so human eyes trace letters effortlessly)
             primary_col = (*random.choice(warm_palette), 245)
-            s_draw.line(pts, fill=primary_col, width=3, joint="curve")
+            s_draw.line(pts, fill=primary_col, width=2, joint="curve")
 
-            # Apply exact same striped warm + violet/indigo pattern as the letters
+            # Add subtle cool accent segments matching the letters' striped pattern
             s_np = np.array(single)
             cool_col = np.array(random.choice(cool_palette), dtype=np.uint8)
-            cool_band = ((gx - gy + random.randint(0, 9)) % 11) < 3
+            cool_band = ((gx - gy + random.randint(0, 9)) % 13) < 3
             mask = s_np[..., 3] > 20
             s_np[mask & cool_band, :3] = cool_col
             arc_layer.alpha_composite(Image.fromarray(s_np, mode="RGBA"))
