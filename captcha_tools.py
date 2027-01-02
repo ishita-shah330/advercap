@@ -148,34 +148,54 @@ class CaptchaTools:
 
     def _draw_distractor_curves(
         self,
-        draw: ImageDraw.ImageDraw,
-        palette: list[tuple[int, int, int]],
-        count: int = 2,
-    ) -> None:
+        fg_layer: Image.Image,
+        warm_palette: list[tuple[int, int, int]],
+        cool_palette: list[tuple[int, int, int]],
+        count: int | None = None,
+    ) -> Image.Image:
         """
-        Draw 2 dashed/hatched distractor curves (~2-3px) using mixed hues
-        so they blend with text rhythm without obscuring character shapes.
+        Draw 1-2 bright curved distractor arcs (~60% of font stroke thickness: 3px)
+        using the exact same striped neon pink/orange + violet pattern as the letters
+        so they receive matching 60/40 diagonal hatching downstream.
         """
-        for _ in range(count):
-            col = (*random.choice(palette), random.randint(145, 180))
-            width = random.choice([2, 3])
-            anchors_x = np.linspace(-6, self.W + 6, 7)
-            y = random.uniform(14, self.H - 14)
-            anchors_y = [y]
-            for _ in range(6):
-                y = float(np.clip(y + random.uniform(-16, 16), 8, self.H - 8))
-                anchors_y.append(y)
+        n_arcs = count if count is not None else random.randint(1, 2)
+        arc_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        gy, gx = np.indices((self.H, self.W))
 
-            dense_x = np.linspace(-6, self.W + 6, 65)
-            dense_y = np.interp(dense_x, anchors_x, anchors_y)
+        for _ in range(n_arcs):
+            single = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+            s_draw = ImageDraw.Draw(single)
 
-            idx = 0
-            while idx < len(dense_x) - 1:
-                dash_end = min(len(dense_x) - 1, idx + random.randint(3, 5))
-                seg = [(float(dense_x[j]), float(dense_y[j])) for j in range(idx, dash_end + 1)]
-                if len(seg) >= 2:
-                    draw.line(seg, fill=col, width=width, joint="curve")
-                idx = dash_end + random.randint(3, 4)
+            # Smooth quadratic Bezier arc sweeping across the text region
+            y0 = random.uniform(14, self.H - 14)
+            y2 = random.uniform(14, self.H - 14)
+            cy = float(np.clip((y0 + y2) / 2.0 + random.choice([-1, 1]) * random.uniform(16, 28), 6, self.H - 6))
+            p0 = (-6.0, y0)
+            p1 = (self.W * random.uniform(0.35, 0.65), cy)
+            p2 = (self.W + 6.0, y2)
+
+            ts = np.linspace(0.0, 1.0, 48)
+            pts = [
+                (
+                    float((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t**2 * p2[0]),
+                    float((1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t**2 * p2[1]),
+                )
+                for t in ts
+            ]
+            primary_col = (*random.choice(warm_palette), 245)
+            s_draw.line(pts, fill=primary_col, width=3, joint="curve")
+
+            # Apply exact same striped warm + violet/indigo pattern as the letters
+            s_np = np.array(single)
+            cool_col = np.array(random.choice(cool_palette), dtype=np.uint8)
+            cool_band = ((gx - gy + random.randint(0, 9)) % 11) < 3
+            mask = s_np[..., 3] > 20
+            s_np[mask & cool_band, :3] = cool_col
+            arc_layer.alpha_composite(Image.fromarray(s_np, mode="RGBA"))
+
+        out = fg_layer.copy()
+        out.alpha_composite(arc_layer)
+        return out
 
     def _apply_diagonal_hatch(self, fg_layer: Image.Image, phase: int = 0) -> Image.Image:
         """
@@ -239,30 +259,33 @@ class CaptchaTools:
             c_np[fg_mask & cool_band, :3] = cool_col
             char_tinted = Image.fromarray(c_np, mode="RGBA")
 
-            angle = random.uniform(-8.0, 8.0)
+            angle = random.uniform(-12.0, 12.0)
             rotated = char_tinted.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
             bbox = rotated.getbbox()
             cropped = rotated.crop(bbox) if bbox else rotated
             gw, gh = cropped.size
             glyphs.append((cropped, gw, gh))
             if idx < n - 1:
-                # 1.5px to 3.5px pre-warp spacing -> lands cleanly at ~0..2px grazing after wave warp
-                gaps.append(random.uniform(1.5, 3.5))
+                # Tightened kerning (-2px to -3px vs prior 1.5..3.5): adjacent edges kiss cleanly
+                gaps.append(random.uniform(-0.8, 0.8))
 
         total_span = sum(gw for _, gw, _ in glyphs) + sum(gaps)
         cursor_x = max(8.0, (self.W - total_span) / 2.0)
 
         text_layer = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
+        wave_phase = random.uniform(0, 6.28)
         for idx, (glyph_img, gw, gh) in enumerate(glyphs):
             px = int(round(cursor_x))
-            py = int(round((self.H - gh) / 2.0 + random.uniform(-4.0, 4.0)))
+            y_wave = 4.0 * math.sin(idx * 1.45 + wave_phase) + random.uniform(-2.0, 2.0)
+            y_jitter = float(np.clip(y_wave, -6.0, 6.0))
+            py = int(round((self.H - gh) / 2.0 + y_jitter))
             px = max(2, min(self.W - gw - 2, px))
             py = max(2, min(self.H - gh - 2, py))
             text_layer.alpha_composite(glyph_img, (px, py))
             if idx < len(gaps):
                 cursor_x += gw + gaps[idx]
 
-        # Gentle wave warp so letters never collide while breaking rigid templates
+        # Gentle wave warp so letters stay crisp while breaking rigid templates
         arr = np.array(text_layer)
         map_y, map_x = np.indices((self.H, self.W), dtype=np.float32)
         amp_y = random.uniform(0.9, 1.5)
@@ -280,9 +303,7 @@ class CaptchaTools:
             borderValue=(0, 0, 0, 0),
         )
         warped_layer = Image.fromarray(warped_arr, mode="RGBA")
-
-        curve_draw = ImageDraw.Draw(warped_layer)
-        self._draw_distractor_curves(curve_draw, mixed_palette, count=2)
+        warped_layer = self._draw_distractor_curves(warped_layer, warm_palette, cool_palette)
 
         return bg, warped_layer, mixed_palette
 
